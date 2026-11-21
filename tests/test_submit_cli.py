@@ -11,6 +11,36 @@ import pytest
 import submit_tpu
 
 
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch, tmp_path):
+    """No real tpu_course.json, saved sign-in, or env from the machine running the tests."""
+    for var in ("JUPYTERHUB_API_TOKEN", "TPU_SUBMIT_AUDIENCE", "TPU_SUBMIT_URL",
+                "TPU_OAUTH_CLIENT_ID", "TPU_OAUTH_CLIENT_SECRET"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("IDL_TPU_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setattr(submit_tpu, "_course_config", lambda: {})
+    monkeypatch.setattr(submit_tpu, "_CACHED_GOOGLE_TOKEN", None)
+    monkeypatch.setattr(submit_tpu, "_CACHED_COURSE_TOKEN", None)
+
+
+def _jwt(claims: dict) -> str:
+    import base64
+    import json
+
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+    return f"h.{body}.sig"
+
+
+class _Resp:
+    def __init__(self, status, data):
+        self.status_code = status
+        self._data = data
+        self.text = str(data)
+
+    def json(self):
+        return self._data
+
+
 def test_hub_token_is_sent_as_token_scheme(monkeypatch):
     monkeypatch.setenv("JUPYTERHUB_API_TOKEN", "hub-tok")
     monkeypatch.setattr(submit_tpu, "SERVICE_URL", "http://unused")
@@ -38,10 +68,112 @@ def test_gcloud_identity_token(monkeypatch):
 
     monkeypatch.setattr(submit_tpu.subprocess, "run", run)
     assert submit_tpu._auth_header() == "Bearer id-token"
-    assert seen == [["gcloud", "auth", "print-identity-token", "--audiences=tpu-submit"]]
+    # User accounts cannot choose an audience, so no --audiences unless one is set.
+    assert seen == [["gcloud", "auth", "print-identity-token"]]
     # Cached for the process, so a log poll does not spawn gcloud again.
     assert submit_tpu._auth_header() == "Bearer id-token"
     assert len(seen) == 1
+
+
+def test_gcloud_audience_only_when_set(monkeypatch):
+    monkeypatch.setenv("TPU_SUBMIT_AUDIENCE", "tpu-submit")
+    seen = []
+
+    class Proc:
+        stdout = "sa-token"
+        stderr = ""
+
+    monkeypatch.setattr(submit_tpu.subprocess, "run", lambda cmd, **_k: seen.append(cmd) or Proc())
+    assert submit_tpu._auth_header() == "Bearer sa-token"
+    assert seen == [["gcloud", "auth", "print-identity-token", "--audiences=tpu-submit"]]
+
+
+def test_course_client_needs_login(monkeypatch):
+    monkeypatch.setattr(submit_tpu, "_course_config", lambda: {"client_id": "cid", "client_secret": "s"})
+    monkeypatch.setattr(submit_tpu.subprocess, "run", lambda *a, **k: pytest.fail("no gcloud with a course client"))
+    with pytest.raises(submit_tpu.SubmitError, match="submit_tpu.py login"):
+        submit_tpu._auth_header()
+
+
+def test_course_token_refreshes_and_caches(monkeypatch):
+    import time
+
+    monkeypatch.setattr(submit_tpu, "_course_config", lambda: {"client_id": "cid", "client_secret": "s"})
+    submit_tpu._save_refresh_token("cid", "refresh-1", "a@andrew.cmu.edu")
+    token = _jwt({"email": "a@andrew.cmu.edu", "exp": time.time() + 3600})
+    posts = []
+
+    def post(url, data, timeout):
+        posts.append(data)
+        return _Resp(200, {"id_token": token})
+
+    monkeypatch.setattr(submit_tpu.requests, "post", post)
+    assert submit_tpu._auth_header() == f"Bearer {token}"
+    assert submit_tpu._auth_header() == f"Bearer {token}"
+    assert len(posts) == 1
+    assert posts[0]["grant_type"] == "refresh_token" and posts[0]["refresh_token"] == "refresh-1"
+    # A refresh token saved for another client is ignored.
+    monkeypatch.setattr(submit_tpu, "_course_config", lambda: {"client_id": "other"})
+    assert submit_tpu._load_refresh_token("other") is None
+
+
+def test_revoked_refresh_token_asks_for_login(monkeypatch):
+    monkeypatch.setattr(submit_tpu, "_course_config", lambda: {"client_id": "cid"})
+    submit_tpu._save_refresh_token("cid", "old", "a@andrew.cmu.edu")
+    monkeypatch.setattr(submit_tpu.requests, "post", lambda *a, **k: _Resp(400, {"error": "invalid_grant"}))
+    with pytest.raises(submit_tpu.SubmitError, match="login"):
+        submit_tpu._course_identity_token()
+
+
+def test_saved_credentials_are_private(monkeypatch, tmp_path):
+    submit_tpu._save_refresh_token("cid", "r", "a@andrew.cmu.edu")
+    path = tmp_path / "cfg" / "credentials.json"
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    submit_tpu.logout()
+    assert not path.exists()
+
+
+def test_login_loopback_flow(monkeypatch):
+    import threading
+    import time
+    import urllib.parse
+    import urllib.request
+
+    monkeypatch.setattr(submit_tpu, "_course_config", lambda: {"client_id": "cid", "client_secret": "s"})
+    id_token = _jwt({"email": "a@andrew.cmu.edu", "exp": time.time() + 3600})
+    exchanged = {}
+
+    def fake_browser(url):
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        assert q["scope"] == ["openid email"] and q["code_challenge_method"] == ["S256"]
+        target = f"{q['redirect_uri'][0]}/?code=abc&state={q['state'][0]}"
+        threading.Thread(target=lambda: urllib.request.urlopen(target, timeout=5).read(), daemon=True).start()
+        return True
+
+    def post(url, data, timeout):
+        exchanged.update(data)
+        return _Resp(200, {"id_token": id_token, "refresh_token": "r-1"})
+
+    monkeypatch.setattr("webbrowser.open", fake_browser)
+    monkeypatch.setattr(submit_tpu.requests, "post", post)
+    assert submit_tpu.login(timeout=10) == "a@andrew.cmu.edu"
+    assert exchanged["code"] == "abc" and exchanged["grant_type"] == "authorization_code"
+    assert exchanged["code_verifier"]
+    assert submit_tpu._load_refresh_token("cid")["refresh_token"] == "r-1"
+
+
+def test_cli_follow_is_default(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(submit_tpu, "SERVICE_URL", "http://example")
+    seen = {}
+    monkeypatch.setattr(
+        submit_tpu, "submit",
+        lambda script, args=(), root=None, follow=False, dataset="default", **_k: seen.update(follow=follow),
+    )
+    submit_tpu.main(["run", "--entry", "train.py"])
+    assert seen["follow"] is True
+    submit_tpu.main(["run", "--entry", "train.py", "--no-follow"])
+    assert seen["follow"] is False
 
 
 def test_gcloud_login_hint(monkeypatch):
@@ -107,11 +239,11 @@ def test_cli_run_packs_cwd_and_follow(monkeypatch, tmp_path, capsys):
     assert seen["follow"] is True
 
 
-def test_starter_template_client_matches_notebooks():
+def test_starter_client_matches_source():
     root = Path(__file__).resolve().parents[1]
-    notebook = (root / "notebooks" / "submit_tpu.py").read_bytes()
-    starter = (root / "starter_template" / "submit_tpu.py").read_bytes()
-    assert notebook == starter
+    source = (root / "client" / "submit_tpu.py").read_bytes()
+    starter = (root / "starter" / "submit_tpu.py").read_bytes()
+    assert source == starter, "run `make starter-sync` after editing client/submit_tpu.py"
 
 
 def test_detach_message_names_the_cli(monkeypatch):

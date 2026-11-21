@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-for sub in ("services/tpu-submit", "notebooks", "docker/tpu-job"):
+for sub in ("service", "client", "job"):
     sys.path.insert(0, str(ROOT / sub))
 
 from tpu_submit import names  # noqa: E402

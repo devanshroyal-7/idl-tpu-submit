@@ -1,38 +1,26 @@
-"""Run a training script on a TPU chip from a CPU notebook, like sbatch.
+"""Submit a training script to the course TPU pool from your laptop, like sbatch.
 
-Your notebook has no accelerator. submit() packs the folder your script lives in, sends
-it to the course's TPU submission service, and the service queues a job on the shared
-v5e pool. When a chip is free the job unpacks your folder and the dataset on the chip's
-machine (or mounts /tartan/11785 read-only), runs your script, and keeps uploading its
-log and expts/ folder (checkpoints, results.csv) so you can watch it and download the
-results here.
+Work locally first (pytest, `python train.py --smoke-test`, short runs on the data
+subset). When the code is ready, send the folder to a TPU chip:
 
-    import submit_tpu
-    job = submit_tpu.submit("train.py", args=["--config", "config.yaml"])
-    submit_tpu.watch(job)    # live log; stopping this cell does NOT stop the job
-    submit_tpu.status()      # your jobs, and your place in line
-    submit_tpu.pull(job)     # copy expts/ and job.log into ./tpu_runs/<job id>/
-    submit_tpu.cancel(job)   # stop it and give the chip back
-
-The same file is a local CLI. Inside a notebook pod it still uses JUPYTERHUB_API_TOKEN.
-On a laptop it uses `gcloud auth print-identity-token` (run `gcloud auth login` first):
-
-    python submit_tpu.py run --entry train.py --config config.yaml --port-forward --follow
-    python submit_tpu.py logs JOB_ID --follow
-    python submit_tpu.py status JOB_ID
-    python submit_tpu.py cancel JOB_ID
+    python submit_tpu.py login                       # once per machine, opens a browser
+    python submit_tpu.py run --entry train.py --config config.yaml
+    python submit_tpu.py status                      # your jobs and place in line
+    python submit_tpu.py logs JOB_ID                 # re-attach to the live log
+    python submit_tpu.py cancel JOB_ID               # stop it and free the chip
     python submit_tpu.py download JOB_ID --file submission.csv --out ./outputs
 
-Ctrl+C while following logs only stops the stream. The Kubernetes Job keeps running.
+`run` packs the current folder (code only: no datasets, checkpoints, notebooks, or
+secrets), queues one job, and streams its log. Ctrl+C stops the stream, not the job.
+On the chip the full dataset is available under DATA_ROOT, and everything your script
+writes under expts/ is uploaded every few minutes and when it exits. A job pushed off
+its chip restarts and resumes from the last uploaded checkpoint (TPU_RESUMED=1).
 
-The chip is held only while your job runs. You can have one job queued or running at a
-time. A job pushed off its chip by the cluster restarts on its own and resumes from the
-last checkpoint it uploaded. To continue a finished or failed run, submit again with
-resume_from=<old job>.
+The service URL and sign-in client come from tpu_course.json next to this file.
+WANDB_API_KEY, KAGGLE_* and HF_TOKEN from the environment, ./.env, ~/.env or
+~/.kaggle/kaggle.json are passed to the job as secrets, never packed with the code.
 
-Credentials in /home/jovyan/.env (WANDB_API_KEY, KAGGLE_API_TOKEN, HF_TOKEN, etc.) or
-~/.kaggle/kaggle.json are automatically forwarded to your TPU job as environment
-variables via a per-job Kubernetes Secret—never bundled into the uploaded code archive.
+The same functions work from Python: submit(), watch(), status(), pull(), cancel().
 """
 
 from __future__ import annotations
@@ -187,13 +175,208 @@ def _discover_credentials(extra_env: dict | None = None) -> dict[str, str]:
 
 # --------------------------------------------------------------------------- HTTP
 
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+_CACHED_COURSE_TOKEN: tuple[str, float] | None = None
+
+
+def _config_dir() -> Path:
+    return Path(os.environ.get("IDL_TPU_CONFIG_DIR") or (Path.home() / ".config" / "idl-tpu"))
+
+
+def _course_config() -> dict:
+    """Service URL and course sign-in client, from tpu_course.json and the environment.
+
+    The starter repo ships tpu_course.json next to this file. Environment variables win:
+    TPU_SUBMIT_URL, TPU_OAUTH_CLIENT_ID, TPU_OAUTH_CLIENT_SECRET.
+    """
+    cfg: dict = {}
+    for path in (Path(__file__).resolve().with_name("tpu_course.json"), Path.cwd() / "tpu_course.json"):
+        if path.is_file():
+            try:
+                cfg.update(json.loads(path.read_text(encoding="utf-8")))
+            except ValueError:
+                raise SubmitError(f"{path} is not valid JSON.") from None
+            break
+    for key, var in (("url", "TPU_SUBMIT_URL"), ("client_id", "TPU_OAUTH_CLIENT_ID"),
+                     ("client_secret", "TPU_OAUTH_CLIENT_SECRET")):
+        if os.environ.get(var, "").strip():
+            cfg[key] = os.environ[var].strip()
+    return cfg
+
+
+def _jwt_claims(token: str) -> dict:
+    """Decode a JWT payload without checking it. The service does the checking."""
+    import base64
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload))
+    except (IndexError, ValueError):
+        return {}
+
+
+def _save_refresh_token(client_id: str, refresh_token: str, email: str) -> None:
+    path = _config_dir() / "credentials.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"client_id": client_id, "refresh_token": refresh_token, "email": email}, f)
+
+
+def _load_refresh_token(client_id: str) -> dict | None:
+    path = _config_dir() / "credentials.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if data.get("client_id") != client_id or not data.get("refresh_token"):
+        return None
+    return data
+
+
+def login(open_browser: bool = True, timeout: float = 300) -> str:
+    """Sign in with your course Google account once. Returns the email you signed in as.
+
+    Opens a browser, receives Google's redirect on a local port (PKCE, nothing is typed),
+    and keeps a refresh token in ~/.config/idl-tpu/credentials.json (mode 600).
+    """
+    import base64
+    import hashlib
+    import html
+    import http.server
+    import secrets
+    import urllib.parse
+    import webbrowser
+
+    global _CACHED_COURSE_TOKEN
+    cfg = _course_config()
+    client_id, client_secret = cfg.get("client_id", ""), cfg.get("client_secret", "")
+    if not client_id:
+        raise SubmitError(
+            "No course sign-in is configured: tpu_course.json is missing or has no client_id. "
+            "Use the submit_tpu.py and tpu_course.json from your course starter repo."
+        )
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    state = secrets.token_urlsafe(16)
+    result: dict[str, str] = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 (http.server API)
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if query.get("state", [""])[0] != state:
+                self.send_response(404)
+                self.end_headers()
+                return
+            result.update({k: v[0] for k, v in query.items()})
+            ok = "code" in result
+            body = ("Signed in. You can close this tab and go back to the terminal." if ok
+                    else f"Sign-in failed: {html.escape(result.get('error', 'unknown error'))}")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(f"<!doctype html><p>{body}</p>".encode())
+
+        def log_message(self, *args):  # keep the terminal quiet
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    redirect_uri = f"http://127.0.0.1:{server.server_address[1]}"
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "openid email",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "state": state,
+        "access_type": "offline",
+        "prompt": "consent",
+        "hd": cfg.get("domain", "andrew.cmu.edu"),
+    }
+    url = GOOGLE_AUTH_URL + "?" + urllib.parse.urlencode(params)
+    print("Sign in with your course Google account. If no browser opens, visit:\n" + url, flush=True)
+    if open_browser:
+        webbrowser.open(url)
+    server.timeout = 1.0
+    deadline = time.time() + timeout
+    try:
+        while "code" not in result and "error" not in result and time.time() < deadline:
+            server.handle_request()
+    finally:
+        server.server_close()
+    if "code" not in result:
+        raise SubmitError(f"Sign-in did not complete ({result.get('error', 'timed out')}).")
+    resp = requests.post(GOOGLE_TOKEN_URL, data={
+        "code": result["code"],
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": redirect_uri,
+        "grant_type": "authorization_code",
+        "code_verifier": verifier,
+    }, timeout=30)
+    if resp.status_code != 200:
+        raise SubmitError(f"Google refused the sign-in: {resp.text.strip()[:300]}")
+    data = resp.json()
+    id_token = data.get("id_token", "")
+    email = _jwt_claims(id_token).get("email", "")
+    if not data.get("refresh_token"):
+        raise SubmitError("Google did not return a refresh token. Run `python submit_tpu.py login` again.")
+    _save_refresh_token(client_id, data["refresh_token"], email)
+    _CACHED_COURSE_TOKEN = (id_token, float(_jwt_claims(id_token).get("exp", 0)))
+    print(f"signed in as {email}", flush=True)
+    return email
+
+
+def logout() -> None:
+    """Forget the saved sign-in on this machine."""
+    global _CACHED_COURSE_TOKEN
+    _CACHED_COURSE_TOKEN = None
+    path = _config_dir() / "credentials.json"
+    if path.exists():
+        path.unlink()
+    print("signed out", flush=True)
+
+
+def _course_identity_token(force: bool = False) -> str:
+    """Fresh ID token for the course client, from the saved refresh token."""
+    global _CACHED_COURSE_TOKEN
+    if _CACHED_COURSE_TOKEN and not force and _CACHED_COURSE_TOKEN[1] - 120 > time.time():
+        return _CACHED_COURSE_TOKEN[0]
+    cfg = _course_config()
+    saved = _load_refresh_token(cfg["client_id"])
+    if saved is None:
+        raise SubmitError("You are not signed in. Run: python submit_tpu.py login")
+    resp = requests.post(GOOGLE_TOKEN_URL, data={
+        "client_id": cfg["client_id"],
+        "client_secret": cfg.get("client_secret", ""),
+        "refresh_token": saved["refresh_token"],
+        "grant_type": "refresh_token",
+    }, timeout=30)
+    if resp.status_code in (400, 401):
+        raise SubmitError("Your sign-in expired or was revoked. Run: python submit_tpu.py login")
+    if resp.status_code != 200 or not resp.json().get("id_token"):
+        raise SubmitError(f"Could not refresh your sign-in (HTTP {resp.status_code}). Try again shortly.")
+    id_token = resp.json()["id_token"]
+    _CACHED_COURSE_TOKEN = (id_token, float(_jwt_claims(id_token).get("exp", 0)))
+    return id_token
+
+
 def _gcloud_identity_token(force: bool = False) -> str:
-    """Identity token for the laptop CLI. Notebooks never call this."""
+    """TA fallback when no course client is configured: the gcloud user's ID token.
+
+    Only service accounts can choose an audience, so --audiences is passed only when
+    TPU_SUBMIT_AUDIENCE is set. The service accepts user tokens issued to gcloud only
+    when it runs with ALLOW_GCLOUD_TOKENS=true.
+    """
     global _CACHED_GOOGLE_TOKEN
     if _CACHED_GOOGLE_TOKEN and not force:
         return _CACHED_GOOGLE_TOKEN
-    audience = os.environ.get("TPU_SUBMIT_AUDIENCE", "tpu-submit")
-    cmd = ["gcloud", "auth", "print-identity-token", f"--audiences={audience}"]
+    audience = os.environ.get("TPU_SUBMIT_AUDIENCE", "").strip()
+    cmd = ["gcloud", "auth", "print-identity-token"]
+    if audience:
+        cmd.append(f"--audiences={audience}")
     try:
         proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
     except FileNotFoundError:
@@ -215,19 +398,29 @@ def _gcloud_identity_token(force: bool = False) -> str:
     return token
 
 
-def _auth_header() -> str:
-    """Notebook pods send their hub token. Everywhere else, a Google identity token."""
+def _auth_header(force: bool = False) -> str:
+    """Course sign-in on a laptop; hub token in a legacy notebook; gcloud for TAs."""
     hub = os.environ.get("JUPYTERHUB_API_TOKEN", "").strip()
     if hub:
         return f"token {hub}"
-    return f"Bearer {_gcloud_identity_token()}"
+    if _course_config().get("client_id"):
+        return f"Bearer {_course_identity_token(force)}"
+    return f"Bearer {_gcloud_identity_token(force)}"
+
+
+def _service_url() -> str:
+    """--port-forward or TPU_SUBMIT_URL wins, then the "url" in tpu_course.json."""
+    global SERVICE_URL
+    if not SERVICE_URL:
+        SERVICE_URL = str(_course_config().get("url", "")).rstrip("/")
+    return SERVICE_URL
 
 
 def _session() -> requests.Session:
-    if not SERVICE_URL:
+    if not _service_url():
         raise SubmitError(
-            "TPU_SUBMIT_URL is not set. Inside the hub it is injected automatically. "
-            "On a laptop, pass --port-forward or export TPU_SUBMIT_URL=http://127.0.0.1:8080."
+            "No service URL: tpu_course.json is missing its \"url\" and TPU_SUBMIT_URL is not set. "
+            "TAs can pass --port-forward instead."
         )
     s = requests.Session()
     s.headers["Authorization"] = _auth_header()
@@ -239,7 +432,7 @@ def _call(method: str, path: str, *, timeout=(10, 120), stream=False, **kw) -> r
     retried = False
     while True:
         try:
-            resp = _session().request(method, SERVICE_URL + path, timeout=timeout, stream=stream, **kw)
+            resp = _session().request(method, _service_url() + path, timeout=timeout, stream=stream, **kw)
         except requests.ConnectionError as e:
             raise SubmitError(
                 f"Could not reach the TPU submission service at {SERVICE_URL}. "
@@ -254,7 +447,7 @@ def _call(method: str, path: str, *, timeout=(10, 120), stream=False, **kw) -> r
             retried = True
             resp.close()
             _CACHED_GOOGLE_TOKEN = None
-            _gcloud_identity_token(force=True)
+            _auth_header(force=True)
             continue
         if resp.status_code >= 400:
             try:
@@ -707,7 +900,7 @@ def _cli_prefix(args) -> str:
 def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--port-forward", action="store_true",
-        help="kubectl port-forward svc/tpu-submit (no DNS or Ingress change)",
+        help="TAs: reach svc/tpu-submit through kubectl instead of the public URL",
     )
     parser.add_argument(
         "--namespace",
@@ -716,7 +909,7 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--audience", default=None,
-        help="Google identity token audience (default: tpu-submit or $TPU_SUBMIT_AUDIENCE)",
+        help="TA fallback only: gcloud token audience for a service account ($TPU_SUBMIT_AUDIENCE)",
     )
 
 
@@ -726,15 +919,24 @@ def main(argv=None) -> int:
     _CLI_MODE = True
     parser = argparse.ArgumentParser(
         prog="submit_tpu.py",
-        description="Submit and watch a TPU job from a laptop or a hub notebook.",
+        description="Submit and watch a TPU job from your laptop.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_login = sub.add_parser("login", help="Sign in with your course Google account (once per machine)")
+    p_login.add_argument("--no-browser", action="store_true", help="Print the sign-in URL only")
+    sub.add_parser("logout", help="Forget the saved sign-in on this machine")
+    p_who = sub.add_parser("whoami", help="Who the service thinks you are, your budget, and datasets")
+    _add_common(p_who)
 
     p_run = sub.add_parser("run", help="Pack the working directory and queue a job")
     _add_common(p_run)
     p_run.add_argument("--entry", required=True, help="Python file to run, e.g. train.py")
     p_run.add_argument("--config", default=None, help="Passed as --config <file>")
-    p_run.add_argument("--follow", action="store_true", help="Stream logs until the job finishes")
+    p_run.add_argument(
+        "--follow", action=argparse.BooleanOptionalAction, default=True,
+        help="Stream logs until the job finishes (default; --no-follow returns right away)",
+    )
     p_run.add_argument("--root", default=None, help="Directory to pack (default: working directory)")
     p_run.add_argument("--dataset", default="default")
     p_run.add_argument("script_args", nargs=argparse.REMAINDER, help="Extra script args after --")
@@ -742,7 +944,10 @@ def main(argv=None) -> int:
     p_logs = sub.add_parser("logs", help="Print or follow a job log")
     _add_common(p_logs)
     p_logs.add_argument("job_id")
-    p_logs.add_argument("--follow", action="store_true")
+    p_logs.add_argument(
+        "--follow", action=argparse.BooleanOptionalAction, default=True,
+        help="Keep streaming until the job ends (default; --no-follow prints the log so far)",
+    )
 
     p_status = sub.add_parser("status", help="Queue position, state, and pod phase")
     _add_common(p_status)
@@ -754,11 +959,17 @@ def main(argv=None) -> int:
 
     p_dl = sub.add_parser("download", help="Copy one artifact back to this machine")
     _add_common(p_dl)
-    p_dl.add_argument("job_id")
+    p_dl.add_argument("job_id", nargs="?", help="default: your latest job")
     p_dl.add_argument("--file", default="submission.csv")
     p_dl.add_argument("--out", default="./outputs")
 
     args = parser.parse_args(argv)
+    if args.cmd == "login":
+        login(open_browser=not args.no_browser)
+        return 0
+    if args.cmd == "logout":
+        logout()
+        return 0
     if args.audience:
         os.environ["TPU_SUBMIT_AUDIENCE"] = args.audience
     _CLI_PREFIX = _cli_prefix(args)
@@ -768,9 +979,9 @@ def main(argv=None) -> int:
             forward = _PortForward(args.namespace)
             SERVICE_URL = forward.start().rstrip("/")
             print(f"forwarding {SERVICE_URL} -> svc/tpu-submit.{args.namespace}", flush=True)
-        elif not SERVICE_URL:
-            SERVICE_URL = os.environ.get("TPU_SUBMIT_URL", "").rstrip("/")
-        if args.cmd == "run":
+        if args.cmd == "whoami":
+            print(json.dumps(usage(), indent=2))
+        elif args.cmd == "run":
             extra = list(args.script_args or [])
             if extra[:1] == ["--"]:
                 extra = extra[1:]

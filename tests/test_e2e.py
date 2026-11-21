@@ -20,7 +20,7 @@ import submit_tpu
 from tpu_submit import names
 
 ROOT = Path(__file__).resolve().parents[1]
-ENTRYPOINT = ROOT / "docker" / "tpu-job" / "tpu_entrypoint.py"
+ENTRYPOINT = ROOT / "job" / "tpu_entrypoint.py"
 
 TRAIN = """
 import os, sys, pathlib
