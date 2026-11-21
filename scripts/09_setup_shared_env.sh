@@ -73,23 +73,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. Ensure namespace and tartan-admin ServiceAccount exist
-kubectl get namespace "${NAMESPACE}" >/dev/null 2>&1 || kubectl create namespace "${NAMESPACE}"
-cat <<EOF | kubectl apply -f -
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: tartan-admin
-  namespace: ${NAMESPACE}
-EOF
-
-# 2. Create temporary ConfigMap for requirements.txt
+# 1. Create temporary ConfigMap for requirements.txt
 log_info "Staging requirements file as ConfigMap '${CM_NAME}'..."
 kubectl -n "${NAMESPACE}" create configmap "${CM_NAME}" \
   --from-file="requirements.txt=${REQ_FILE}" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-# 3. Launch batch Job to provision venv on Tartan
+# 2. Launch batch Job to provision venv on Tartan
 cat <<EOF | kubectl apply -f -
 apiVersion: batch/v1
 kind: Job
@@ -106,7 +96,7 @@ spec:
       annotations:
         gke-gcsfuse/volumes: "true"
     spec:
-      serviceAccountName: tartan-admin
+      serviceAccountName: student
       restartPolicy: Never
       containers:
         - name: env-builder
