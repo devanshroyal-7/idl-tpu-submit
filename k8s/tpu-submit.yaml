@@ -1,6 +1,6 @@
 # The TPU submission service: the only thing that creates student Jobs.
 #
-# Applied by scripts/03_deploy_submit.sh, which fills in the __PLACEHOLDERS__ from
+# Applied by scripts/03_deploy_submit.sh, which fills in the double-underscore placeholders from
 # config.env and creates the two ConfigMaps this needs:
 #   tpu-submit-code   service/tpu_submit/*.py and service/requirements.txt
 #   tpu-entrypoint    job/tpu_entrypoint.py, mounted into every TPU job at /opt/tpu
