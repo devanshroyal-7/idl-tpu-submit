@@ -11,11 +11,13 @@
 # and admits only the number that the pool can serve.
 #
 # Two flavors, in order of preference:
+#   v5e-flex      DWS flex-start, $0.60 for each chip-hour, no guaranteed start time,
+#                 not preempted once running
 #   v5e-ondemand  predictable, $1.20 for each chip-hour
-#   v5e-flex      DWS flex-start, $0.60 for each chip-hour, no guaranteed start time
 #
-# Kueue moves work to flex when the on-demand quota is full. The lower-cost capacity is
-# therefore used, and no student waits for it.
+# Kueue admits to flex first and moves work to on-demand when the flex quota is full.
+# The lower-cost capacity is therefore used first. A job whose flex node never arrives
+# is released and requeued after waitForPodsReady's timeout (02_create_cluster.sh).
 #
 # Four section ClusterQueues share one cohort. Each section has a guaranteed share.
 # Each section can borrow the unused chips of the other sections. If section A is the
