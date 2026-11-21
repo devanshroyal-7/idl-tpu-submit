@@ -34,7 +34,7 @@ OCEAN_BUCKET         ?= $(TARTAN_BUCKET)
 
 export PROJECT REGION CLUSTER NS NAMESPACE=$(NS) STUDENTS POOL_CHIPS WARM DOMAIN STUDENT_GROUP TA_GROUP ADMIN_USERS TEST_ACCOUNTS TPU_ACCELERATOR TPU_TOPOLOGY TPU_IMAGE SINGLEUSER_IMAGE SINGLEUSER_IMAGE_TAG SHARED_ENV_NAME REQUIREMENTS_FILE ENV_BUILDER_CPU ENV_BUILDER_MEMORY ENV_BUILDER_STORAGE TARTAN_BUCKET OCEAN_BUCKET
 
-.PHONY: check preflight cluster image storage shared-env hub iap ip domain dns-record warm-on warm-off demo smoke smoke-submit test scale report expand-pvcs expand-pvcs-dry-run clean-pvcs clean-pvcs-dry-run secrets teardown venv admin-list admin-grant admin-project help
+.PHONY: check preflight cluster image storage shared-env hub iap ip domain dns-record warm-on warm-off demo smoke smoke-submit submit-ingress test scale report expand-pvcs expand-pvcs-dry-run clean-pvcs clean-pvcs-dry-run secrets teardown venv admin-list admin-grant admin-project help
 
 # Ensure the PROJECT variable is set before proceeding.
 check:
@@ -92,6 +92,11 @@ test:
 # port-forwarding, which binds to a single proxy pod and dies when that pod moves.
 iap: check
 	bash scripts/08_setup_iap.sh
+
+# Opt-in public URL for the laptop CLI. Does not change the JupyterHub ingress.
+# Day-to-day TA testing uses `python submit_tpu.py run --port-forward` instead.
+submit-ingress: check
+	bash scripts/14_expose_submit.sh
 
 # Display the reserved GCP Global Static IP and active ingress mapping
 ip: check
@@ -210,6 +215,7 @@ help:
 	@echo "  make smoke-submit PROJECT=.. Submit hello.py through the tpu-submit service"
 	@echo "  make test                    Unit & e2e tests for tpu-submit, client, and TPU wrapper"
 	@echo "  make iap PROJECT=...         Configure HTTPS Ingress & Google Identity-Aware Proxy"
+	@echo "  make submit-ingress PROJECT=...  Opt-in public URL for the laptop CLI (hub ingress unchanged)"
 	@echo "  make ip PROJECT=...          Show reserved static IP and active domain mapping"
 	@echo "  make domain DOMAIN=...       Reconfigure Ingress/SSL cert for custom university subdomain"
 	@echo "  make dns-record DOMAIN=.. ZONE=.. Auto-create Cloud DNS A-record and apply to Ingress"

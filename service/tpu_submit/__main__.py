@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .app import make_app, start_background
 from .config import Settings
 from .core import Core
-from .hubauth import HubAuth
+from .hubauth import DualAuth, GoogleOIDCAuth, HubAuth
 
 
 def build_store(settings: Settings):
@@ -27,7 +27,16 @@ async def main() -> None:
     from .cluster import KubeCluster
 
     core = Core(settings, build_store(settings), KubeCluster(settings.namespace))
-    auth = HubAuth(settings.hub_api_url, settings.service_name, settings.require_access_scope)
+    hub = HubAuth(settings.hub_api_url, settings.service_name, settings.require_access_scope)
+    oidc = None
+    if settings.oidc_audiences:
+        oidc = GoogleOIDCAuth(
+            settings.oidc_audiences,
+            settings.allowed_email_domains,
+            settings.allowed_emails,
+            settings.admin_emails,
+        )
+    auth = DualAuth(hub, oidc)
     executor = ThreadPoolExecutor(max_workers=32)
     app = make_app(core, auth, settings, executor)
     server = app.listen(settings.port, max_buffer_size=64 * 1024 * 1024, idle_connection_timeout=900)

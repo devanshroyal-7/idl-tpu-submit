@@ -224,6 +224,13 @@ def test_http_access_rules(client, homework, tmp_path):
     r = requests.put(f"{url}/internal/files/expts/x.bin", headers=good, data=b"complete")
     assert r.status_code == 200
     assert {"path": "expts/x.bin", "size": 8} in submit_tpu.files(job)
+    alice = {"Authorization": "token tok-alice"}
+    saved = requests.get(f"{url}/api/jobs/{job.id}/download", headers=alice, params={"file": "x.bin"})
+    assert saved.status_code == 200 and saved.content == b"complete"
+    alias = requests.get(f"{url}/download/{job.id}", headers=alice, params={"file": "expts/x.bin"})
+    assert alias.status_code == 200 and alias.content == b"complete"
+    assert requests.get(f"{url}/download/{job.id}", params={"file": "x.bin"}).status_code == 401
+    assert requests.get(f"{url}/api/jobs/{job.id}/download", headers=bob, params={"file": "x.bin"}).status_code == 404
 
 
 def test_snapshot_size_cap_on_server(client, tmp_path, settings, monkeypatch):

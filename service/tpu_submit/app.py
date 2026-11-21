@@ -12,6 +12,7 @@ Students (JupyterHub token in "Authorization: token ..."):
     GET    /api/jobs/<id>/logs             ?offset=N&pod=NAME, incremental
     GET    /api/jobs/<id>/files            uploaded files
     GET    /api/jobs/<id>/files/<path>     download one file
+    GET    /api/jobs/<id>/download         ?file=submission.csv (also /download/<id>)
 
 TPU jobs ("X-TPU-Job: <job name>" and "Authorization: Bearer <job token>"):
 
@@ -124,11 +125,21 @@ class UserBase(Base):
     async def authenticate(self) -> str:
         header = self.request.headers.get("Authorization", "")
         scheme, _, token = header.partition(" ")
-        if scheme.lower() not in ("token", "bearer") or not token.strip():
-            raise ApiError(401, "Missing JupyterHub token. Run this from your hub notebook.")
-        caller = await self.run(self.auth.user_for_token, token.strip())
+        scheme = scheme.lower()
+        if scheme not in ("token", "bearer") or not token.strip():
+            raise ApiError(
+                401,
+                "Missing token. Notebooks send a JupyterHub token. "
+                "Laptops send a Google identity token: gcloud auth print-identity-token.",
+            )
+        caller = await self.run(self.auth.user_for_token, token.strip(), scheme)
         if caller is None:
-            raise ApiError(403, "This JupyterHub token cannot use the TPU submission service.")
+            raise ApiError(
+                403,
+                "This token cannot use the TPU submission service. "
+                "Notebooks need a JupyterHub token with access to tpu-submit. "
+                "Laptops need a Google identity token for an allowed email.",
+            )
         self.caller = caller
         target = self.get_query_argument("user", None)
         if target and target != caller["name"]:
@@ -272,6 +283,18 @@ class FileHandler(UserBase):
         await self.stream_file(await self.run(self.core.open_file, self.user, job_id, path))
 
 
+class DownloadHandler(UserBase):
+    """One uploaded artifact, looked up by basename (submission.csv) or full path."""
+
+    async def get(self, job_id):
+        await self.authenticate()
+        filename = self.get_query_argument("file", "submission.csv")
+        path = await self.run(self.core.resolve_download, self.user, job_id, filename)
+        name = path.rsplit("/", 1)[-1]
+        self.set_header("Content-Disposition", f'attachment; filename="{name}"')
+        await self.stream_file(await self.run(self.core.open_file, self.user, job_id, path))
+
+
 class JobBase(Base):
     """Requests from a running TPU job, authenticated by its per-job token."""
 
@@ -393,6 +416,8 @@ def make_app(core: Core, auth, settings: Settings, executor: ThreadPoolExecutor 
         (rf"/api/jobs/{job_id}/logs", LogsHandler, kw),
         (rf"/api/jobs/{job_id}/files", FilesHandler, kw),
         (rf"/api/jobs/{job_id}/files/(.+)", FileHandler, kw),
+        (rf"/api/jobs/{job_id}/download", DownloadHandler, kw),
+        (rf"/download/{job_id}", DownloadHandler, kw),
         (r"/internal/snapshot", SnapshotHandler, kw),
         (r"/internal/inputs", InputsHandler, kw),
         (rf"/internal/inputs/{job_id}/(.+)", InputFileHandler, kw),

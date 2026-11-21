@@ -1,0 +1,22 @@
+# Laptop:  python train.py --config config.yaml --smoke-test
+#          reads data.local and forces JAX onto CPU. Two synthetic batches.
+# TPU job: python submit_tpu.py run --entry train.py --config config.yaml --port-forward
+#          DATA_ROOT wins when tpu-submit unpacked a named dataset. Otherwise data.shared,
+#          the GCS FUSE mount already attached at /tartan/11785 (also mounted at /ocean).
+#
+# checkpoint_dir is under expts/. The TPU entrypoint uploads expts/ to the student
+# bucket, which is the durable per-student store. Notebook home PVCs stay at
+# /home/jovyan and are not mounted into TPU jobs.
+# download --file submission.csv pulls submission_csv back to the laptop.
+
+data:
+  local: ./data_subset
+  shared: /tartan/11785/datasets/starter
+
+checkpoint_dir: expts/checkpoints
+submission_csv: expts/submission.csv
+
+steps: 20
+batch: 8
+features: 4
+classes: 3

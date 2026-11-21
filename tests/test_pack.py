@@ -31,7 +31,8 @@ def homework(tmp_path):
         "tpu_runs/2026/job.log", "hw3_data/hw3p2_data/train/x.npy",
         "hw3_data_subset/hw3p2_data/x.npy", "hw3p2-data/hw3p2_data/x.npy", "data/big.npy",
         "kaggle.json", ".env", ".netrc", "secret.key", "HW3P2.ipynb", "nested/.env.local",
-        ".cache/pip/x",
+        ".cache/pip/x", "dataset/train.npy", "img_cache/tile.png", "weights.npy",
+        "bundle.zip", "cache.npz",
     ]:
         touch(root, rel)
     return root
@@ -43,6 +44,8 @@ def test_sends_code_and_keeps_nested_data_package(homework):
         "train.py", "config.yaml", "hw3lib/__init__.py", "hw3lib/data/asr_dataset.py",
         "hw3lib/data/tokenizer_jsons/tokenizer_char.json", "tests/test_x.py",
     }
+    for rel in ("dataset/train.npy", "img_cache/tile.png", "weights.npy", "bundle.zip", "cache.npz"):
+        assert rel not in sent
 
 
 def test_never_sends_credentials_or_notebooks(homework):
@@ -70,10 +73,10 @@ def test_pack_writes_relative_names(homework, tmp_path):
 
 
 def test_size_cap_names_the_big_files(homework, tmp_path):
-    (homework / "features.npy").write_bytes(b"\0" * (2 * 1024 * 1024))
+    (homework / "features.bin").write_bytes(b"\0" * (2 * 1024 * 1024))
     with pytest.raises(submit_tpu.SubmitError) as err:
         submit_tpu.pack(homework, tmp_path / "snap.tar.gz", max_mb=1)
-    assert "features.npy" in str(err.value)
+    assert "features.bin" in str(err.value)
     assert "limit is 1 MB" in str(err.value)
 
 

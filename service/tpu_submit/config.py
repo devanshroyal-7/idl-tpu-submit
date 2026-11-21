@@ -7,6 +7,10 @@ from dataclasses import dataclass, field
 from typing import Mapping
 
 
+def _csv(raw: str) -> tuple[str, ...]:
+    return tuple(part.strip() for part in raw.replace("\n", ",").split(",") if part.strip())
+
+
 def _parse_datasets(raw: str) -> dict[str, str]:
     """Parse `name=gs://bucket/path.tar,other=gs://...` into a dict."""
     out: dict[str, str] = {}
@@ -57,6 +61,12 @@ class Settings:
     reconcile_interval: int = 60
     spool_dir: str = "/tmp"
     port: int = 8080
+    # Laptop CLI: `gcloud auth print-identity-token --audiences=<one of these>`.
+    # Empty disables Google OIDC. JupyterHub tokens keep working either way.
+    oidc_audiences: tuple[str, ...] = ("tpu-submit",)
+    allowed_email_domains: tuple[str, ...] = ("andrew.cmu.edu",)
+    allowed_emails: tuple[str, ...] = ()
+    admin_emails: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -98,6 +108,17 @@ class Settings:
             reconcile_interval=int(get("RECONCILE_INTERVAL", "60")),
             spool_dir=get("SPOOL_DIR", "/tmp"),
             port=int(get("PORT", "8080")),
+            oidc_audiences=_csv(env["OIDC_AUDIENCES"]) if "OIDC_AUDIENCES" in env else ("tpu-submit",),
+            allowed_email_domains=tuple(
+                part.lower().lstrip("@") for part in (
+                    _csv(env["ALLOWED_EMAIL_DOMAINS"]) if "ALLOWED_EMAIL_DOMAINS" in env
+                    else ("andrew.cmu.edu",)
+                )
+            ),
+            allowed_emails=tuple(part.lower() for part in _csv(env["ALLOWED_EMAILS"]))
+            if "ALLOWED_EMAILS" in env else (),
+            admin_emails=tuple(part.lower() for part in _csv(env["ADMIN_EMAILS"]))
+            if "ADMIN_EMAILS" in env else (),
         )
         if not settings.job_image:
             raise ValueError("TPU_JOB_IMAGE is required")

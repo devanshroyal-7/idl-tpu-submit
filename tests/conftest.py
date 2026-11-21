@@ -118,7 +118,8 @@ class FakeAuth:
     def __init__(self, tokens: dict[str, dict]):
         self.tokens = tokens
 
-    def user_for_token(self, token: str):
+    def user_for_token(self, token: str, scheme: str = "token"):
+        del scheme
         return self.tokens.get(token)
 
 

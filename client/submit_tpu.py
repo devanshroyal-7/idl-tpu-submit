@@ -14,6 +14,17 @@ results here.
     submit_tpu.pull(job)     # copy expts/ and job.log into ./tpu_runs/<job id>/
     submit_tpu.cancel(job)   # stop it and give the chip back
 
+The same file is a local CLI. Inside a notebook pod it still uses JUPYTERHUB_API_TOKEN.
+On a laptop it uses `gcloud auth print-identity-token` (run `gcloud auth login` first):
+
+    python submit_tpu.py run --entry train.py --config config.yaml --port-forward --follow
+    python submit_tpu.py logs JOB_ID --follow
+    python submit_tpu.py status JOB_ID
+    python submit_tpu.py cancel JOB_ID
+    python submit_tpu.py download JOB_ID --file submission.csv --out ./outputs
+
+Ctrl+C while following logs only stops the stream. The Kubernetes Job keeps running.
+
 The chip is held only while your job runs. You can have one job queued or running at a
 time. A job pushed off its chip by the cluster restarts on its own and resumes from the
 last checkpoint it uploaded. To continue a finished or failed run, submit again with
@@ -26,12 +37,16 @@ variables via a per-job Kubernetes Secret—never bundled into the uploaded code
 
 from __future__ import annotations
 
+import argparse
 import fnmatch
 import json
 import os
+import queue
+import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,19 +55,23 @@ import requests
 
 SERVICE_URL = os.environ.get("TPU_SUBMIT_URL", "").rstrip("/")
 MAX_SNAPSHOT_MB = int(os.environ.get("TPU_MAX_SNAPSHOT_MB", "100"))
+_CACHED_GOOGLE_TOKEN: str | None = None
+_CLI_MODE = False
+_CLI_PREFIX = ""
 
 EXCLUDE_DIRS = {
     ".git", ".hg", ".svn", "__pycache__", ".ipynb_checkpoints", ".pytest_cache",
     ".mypy_cache", ".ruff_cache", ".venv", "venv", "node_modules", ".cache",
     ".local", ".config", ".jupyter", ".ipython", ".kaggle", ".ssh",
-    "expts", "checkpoints", "wandb", "tpu_runs",
+    "expts", "checkpoints", "wandb", "tpu_runs", "img_cache",
 }
 # Only at the top of the snapshot: code packages like hw3lib/data/ must still be sent.
-EXCLUDE_TOP_DIRS = ("data", "datasets", "hw*_data", "hw*-data", "hw*_data_subset")
+EXCLUDE_TOP_DIRS = ("data", "dataset", "datasets", "hw*_data", "hw*-data", "hw*_data_subset")
 EXCLUDE_FILES = (
     "*.ipynb", "kaggle.json", ".env", ".env.*", "*.env", ".netrc", "_netrc",
     "*.key", "*.pem", "id_rsa*", "id_ed25519*", "credentials*.json",
     "*.pyc", ".DS_Store", "*.tar.gz.part",
+    "*.npy", "*.npz", "*.zip",
 )
 
 _CREDENTIAL_KEYS = (
@@ -168,34 +187,82 @@ def _discover_credentials(extra_env: dict | None = None) -> dict[str, str]:
 
 # --------------------------------------------------------------------------- HTTP
 
+def _gcloud_identity_token(force: bool = False) -> str:
+    """Identity token for the laptop CLI. Notebooks never call this."""
+    global _CACHED_GOOGLE_TOKEN
+    if _CACHED_GOOGLE_TOKEN and not force:
+        return _CACHED_GOOGLE_TOKEN
+    audience = os.environ.get("TPU_SUBMIT_AUDIENCE", "tpu-submit")
+    cmd = ["gcloud", "auth", "print-identity-token", f"--audiences={audience}"]
+    try:
+        proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise SubmitError(
+            "gcloud is not installed. Install the Google Cloud SDK, then run: gcloud auth login"
+        ) from None
+    except subprocess.CalledProcessError as e:
+        detail = (e.stderr or e.stdout or "").strip()
+        raise SubmitError(
+            "Could not get a Google identity token. Run `gcloud auth login` and try again."
+            + (f"\n{detail}" if detail else "")
+        ) from None
+    token = (proc.stdout or "").strip()
+    if not token:
+        raise SubmitError(
+            "gcloud auth print-identity-token returned an empty token. Run `gcloud auth login`."
+        )
+    _CACHED_GOOGLE_TOKEN = token
+    return token
+
+
+def _auth_header() -> str:
+    """Notebook pods send their hub token. Everywhere else, a Google identity token."""
+    hub = os.environ.get("JUPYTERHUB_API_TOKEN", "").strip()
+    if hub:
+        return f"token {hub}"
+    return f"Bearer {_gcloud_identity_token()}"
+
+
 def _session() -> requests.Session:
     if not SERVICE_URL:
         raise SubmitError(
-            "TPU_SUBMIT_URL is not set. submit_tpu only works from a notebook on the course hub."
+            "TPU_SUBMIT_URL is not set. Inside the hub it is injected automatically. "
+            "On a laptop, pass --port-forward or export TPU_SUBMIT_URL=http://127.0.0.1:8080."
         )
-    token = os.environ.get("JUPYTERHUB_API_TOKEN")
-    if not token:
-        raise SubmitError("JUPYTERHUB_API_TOKEN is not set. Restart your server from the hub.")
     s = requests.Session()
-    s.headers["Authorization"] = f"token {token}"
+    s.headers["Authorization"] = _auth_header()
     return s
 
 
 def _call(method: str, path: str, *, timeout=(10, 120), stream=False, **kw) -> requests.Response:
-    try:
-        resp = _session().request(method, SERVICE_URL + path, timeout=timeout, stream=stream, **kw)
-    except requests.ConnectionError as e:
-        raise SubmitError(
-            f"Could not reach the TPU submission service at {SERVICE_URL}. "
-            f"It may be restarting; try again in a minute. ({e.__class__.__name__})"
-        ) from None
-    if resp.status_code >= 400:
+    global _CACHED_GOOGLE_TOKEN
+    retried = False
+    while True:
         try:
-            message = resp.json().get("error") or resp.text
-        except ValueError:
-            message = resp.text or resp.reason
-        raise SubmitError(f"{message} (HTTP {resp.status_code})")
-    return resp
+            resp = _session().request(method, SERVICE_URL + path, timeout=timeout, stream=stream, **kw)
+        except requests.ConnectionError as e:
+            raise SubmitError(
+                f"Could not reach the TPU submission service at {SERVICE_URL}. "
+                f"It may be restarting; try again in a minute. ({e.__class__.__name__})"
+            ) from None
+        # A laptop token lasts about an hour. Refresh once, then surface the error.
+        if (
+            resp.status_code == 401
+            and not retried
+            and not os.environ.get("JUPYTERHUB_API_TOKEN", "").strip()
+        ):
+            retried = True
+            resp.close()
+            _CACHED_GOOGLE_TOKEN = None
+            _gcloud_identity_token(force=True)
+            continue
+        if resp.status_code >= 400:
+            try:
+                message = resp.json().get("error") or resp.text
+            except ValueError:
+                message = resp.text or resp.reason
+            raise SubmitError(f"{message} (HTTP {resp.status_code})")
+        return resp
 
 
 def _job_id(job) -> str:
@@ -409,9 +476,51 @@ def watch(job=None, poll: float = 10.0) -> dict:
                 return info
             time.sleep(poll)
     except KeyboardInterrupt:
-        print(f"\nstopped watching. Job {job_id} is still running; "
-              f"submit_tpu.cancel('{job_id}') stops it.", flush=True)
+        print(_detach_message(job_id), flush=True)
         return status(job_id)
+
+
+def _detach_message(job_id: str) -> str:
+    """Ctrl+C stops the local stream only. The Job is not deleted."""
+    if _CLI_MODE:
+        return (
+            f"\nstopped watching. Job {job_id} is still running on the cluster.\n"
+            f"Re-attach: python submit_tpu.py{_CLI_PREFIX} logs {job_id} --follow\n"
+            f"Cancel:    python submit_tpu.py{_CLI_PREFIX} cancel {job_id}"
+        )
+    return (
+        f"\nstopped watching. Job {job_id} is still running; "
+        f"submit_tpu.cancel('{job_id}') stops it."
+    )
+
+
+def download(job=None, file: str = "submission.csv", dest: str | os.PathLike | None = None) -> Path:
+    """Download one uploaded artifact (default submission.csv) into dest.
+
+    The service looks up the exact path, then expts/<file>, then a unique basename.
+    """
+    job_id = _job_id(job) if job is not None else _latest()
+    dest = Path(dest) if dest else Path("outputs")
+    dest.mkdir(parents=True, exist_ok=True)
+    target = dest / Path(file).name
+    tmp = target.with_name(target.name + ".part")
+    with _call(
+        "GET", f"/api/jobs/{job_id}/download", params={"file": file}, stream=True, timeout=(10, 600),
+    ) as resp:
+        with tmp.open("wb") as out:
+            for chunk in resp.iter_content(chunk_size=1 << 20):
+                if chunk:
+                    out.write(chunk)
+    tmp.replace(target)
+    print(f"downloaded {file} to {target}", flush=True)
+    return target
+
+
+def _print_job(j: dict) -> None:
+    extra = f"  #{j['position']} in line" if j.get("position") else ""
+    phase = f"  pod {j['pod_phase']}" if j.get("pod_phase") else ""
+    hours = j.get("chip_hours") or 0
+    print(f"{j['id']}  {j['state']:<10} {hours:6.2f} chip-h  {j.get('script', '')}{extra}{phase}")
 
 
 def files(job=None) -> list[dict]:
@@ -512,7 +621,199 @@ def train(
     return out
 
 
+# ------------------------------------------------------------------- local CLI
+
+class _PortForward:
+    """kubectl port-forward to svc/tpu-submit. Dies with this process; the Job does not."""
+
+    def __init__(self, namespace: str):
+        self.namespace = namespace
+        self.proc: subprocess.Popen | None = None
+
+    def start(self) -> str:
+        port = _free_local_port()
+        cmd = [
+            "kubectl", "-n", self.namespace, "port-forward", "svc/tpu-submit",
+            f"127.0.0.1:{port}:8080",
+        ]
+        try:
+            self.proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+        except FileNotFoundError:
+            raise SubmitError(
+                "kubectl is not installed, so --port-forward cannot reach the cluster."
+            ) from None
+        assert self.proc.stdout is not None
+        lines: queue.Queue[str | None] = queue.Queue()
+
+        def reader() -> None:
+            assert self.proc is not None and self.proc.stdout is not None
+            for line in self.proc.stdout:
+                lines.put(line)
+            lines.put(None)
+
+        threading.Thread(target=reader, daemon=True).start()
+        deadline = time.time() + 30
+        collected = ""
+        while time.time() < deadline:
+            try:
+                line = lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                break
+            if line is None:
+                break
+            collected += line
+            for token in line.replace("->", " ").split():
+                if token.startswith("127.0.0.1:"):
+                    return "http://" + token.rstrip(":")
+        self.stop()
+        detail = collected.strip() or "no output"
+        raise SubmitError(
+            f"kubectl port-forward did not start ({detail}). "
+            "Point kubectl at the course cluster and try again."
+        )
+
+    def stop(self) -> None:
+        proc, self.proc = self.proc, None
+        if proc is None or proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def _free_local_port() -> int:
+    import socket
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _cli_prefix(args) -> str:
+    parts = []
+    if getattr(args, "port_forward", False):
+        parts.append("--port-forward")
+        namespace = getattr(args, "namespace", "") or ""
+        if namespace and namespace != "cmu-idl":
+            parts.append(f"--namespace {namespace}")
+    if getattr(args, "audience", None):
+        parts.append(f"--audience {args.audience}")
+    return (" " + " ".join(parts)) if parts else ""
+
+
+def _add_common(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--port-forward", action="store_true",
+        help="kubectl port-forward svc/tpu-submit (no DNS or Ingress change)",
+    )
+    parser.add_argument(
+        "--namespace",
+        default=os.environ.get("TPU_NAMESPACE") or os.environ.get("NS") or "cmu-idl",
+        help="namespace for --port-forward (default: cmu-idl or $TPU_NAMESPACE)",
+    )
+    parser.add_argument(
+        "--audience", default=None,
+        help="Google identity token audience (default: tpu-submit or $TPU_SUBMIT_AUDIENCE)",
+    )
+
+
+def main(argv=None) -> int:
+    """Local CLI. Library callers (notebooks) do not go through here."""
+    global SERVICE_URL, _CLI_MODE, _CLI_PREFIX
+    _CLI_MODE = True
+    parser = argparse.ArgumentParser(
+        prog="submit_tpu.py",
+        description="Submit and watch a TPU job from a laptop or a hub notebook.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_run = sub.add_parser("run", help="Pack the working directory and queue a job")
+    _add_common(p_run)
+    p_run.add_argument("--entry", required=True, help="Python file to run, e.g. train.py")
+    p_run.add_argument("--config", default=None, help="Passed as --config <file>")
+    p_run.add_argument("--follow", action="store_true", help="Stream logs until the job finishes")
+    p_run.add_argument("--root", default=None, help="Directory to pack (default: working directory)")
+    p_run.add_argument("--dataset", default="default")
+    p_run.add_argument("script_args", nargs=argparse.REMAINDER, help="Extra script args after --")
+
+    p_logs = sub.add_parser("logs", help="Print or follow a job log")
+    _add_common(p_logs)
+    p_logs.add_argument("job_id")
+    p_logs.add_argument("--follow", action="store_true")
+
+    p_status = sub.add_parser("status", help="Queue position, state, and pod phase")
+    _add_common(p_status)
+    p_status.add_argument("job_id", nargs="?")
+
+    p_cancel = sub.add_parser("cancel", help="Delete a queued or running job")
+    _add_common(p_cancel)
+    p_cancel.add_argument("job_id")
+
+    p_dl = sub.add_parser("download", help="Copy one artifact back to this machine")
+    _add_common(p_dl)
+    p_dl.add_argument("job_id")
+    p_dl.add_argument("--file", default="submission.csv")
+    p_dl.add_argument("--out", default="./outputs")
+
+    args = parser.parse_args(argv)
+    if args.audience:
+        os.environ["TPU_SUBMIT_AUDIENCE"] = args.audience
+    _CLI_PREFIX = _cli_prefix(args)
+    forward = None
+    try:
+        if args.port_forward:
+            forward = _PortForward(args.namespace)
+            SERVICE_URL = forward.start().rstrip("/")
+            print(f"forwarding {SERVICE_URL} -> svc/tpu-submit.{args.namespace}", flush=True)
+        elif not SERVICE_URL:
+            SERVICE_URL = os.environ.get("TPU_SUBMIT_URL", "").rstrip("/")
+        if args.cmd == "run":
+            extra = list(args.script_args or [])
+            if extra[:1] == ["--"]:
+                extra = extra[1:]
+            if args.config:
+                extra = ["--config", args.config, *extra]
+            submit(
+                args.entry,
+                args=extra,
+                dataset=args.dataset,
+                root=args.root or os.getcwd(),
+                follow=args.follow,
+            )
+        elif args.cmd == "logs":
+            if args.follow:
+                watch(args.job_id)
+            else:
+                sys.stdout.write(logs(args.job_id))
+        elif args.cmd == "status":
+            if args.job_id:
+                _print_job(status(args.job_id))
+            else:
+                status()
+        elif args.cmd == "cancel":
+            cancel(args.job_id)
+        elif args.cmd == "download":
+            download(args.job_id, file=args.file, dest=args.out)
+    finally:
+        if forward is not None:
+            forward.stop()
+    return 0
+
+
 __all__ = [
     "Job", "SubmitError", "submit", "watch", "status", "jobs", "usage", "cancel",
-    "logs", "files", "pull", "collect_files", "pack", "run", "train",
+    "logs", "files", "pull", "download", "collect_files", "pack", "run", "train", "main",
 ]
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except SubmitError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None

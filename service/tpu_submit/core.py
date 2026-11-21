@@ -353,6 +353,12 @@ class Core:
         out = self.view(meta)
         if out["state"] == state.QUEUED:
             out["position"] = self._queue_position(meta["name"])
+        pods = self.cluster.list_pods(f"job-name={meta['name']}")
+        if pods:
+            pods.sort(key=lambda p: p["metadata"].get("creationTimestamp") or "")
+            phase = (pods[-1].get("status") or {}).get("phase")
+            if phase:
+                out["pod_phase"] = phase
         return out
 
     def list_jobs(self, user: str, limit: int = 50) -> list[dict]:
@@ -452,6 +458,36 @@ class Core:
         if opened is None:
             raise ApiError(404, f"No file {clean} in job {job_id}.")
         return opened
+
+    def resolve_download(self, user: str, job_id: str, filename: str) -> str:
+        """Pick the stored object for a CLI download.
+
+        Exact relative path wins, then expts/<path>, then a single basename match
+        such as expts/run/submission.csv for file=submission.csv.
+        """
+        raw = (filename or "").strip()
+        if not raw:
+            raise ApiError(400, "Query parameter file is required.")
+        clean = names.clean_relpath(raw)
+        if clean is None:
+            raise ApiError(400, f"Bad path {raw!r}.")
+        listing = {item["path"] for item in self.files(user, job_id)}
+        if clean in listing:
+            return clean
+        if not clean.startswith("expts/"):
+            nested = "expts/" + clean
+            if nested in listing:
+                return nested
+        base = clean.rsplit("/", 1)[-1]
+        hits = sorted(path for path in listing if path == base or path.endswith("/" + base))
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            raise ApiError(
+                400,
+                f"Multiple files match {raw!r}: {', '.join(hits)}. Pass the full path.",
+            )
+        raise ApiError(404, f"No file {raw} in job {job_id}.")
 
     # ---------------------------------------------------------- TPU job actions
 

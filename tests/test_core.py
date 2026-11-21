@@ -137,8 +137,36 @@ def test_status_follows_the_job(core, cluster, make_snapshot):
     cluster.admit(job["name"])
     running = core.status("alice", job["id"])
     assert running["state"] == state.RUNNING and running["started_at"]
+    assert running["pod_phase"] == "Running"
     cluster.finish(job["name"], ok=False, reason="DeadlineExceeded")
     assert core.status("alice", job["id"])["state"] == state.TIMED_OUT
+
+
+def test_resolve_download_finds_submission(core, make_snapshot, store):
+    job = submit(core, make_snapshot)
+    prefix = names.job_prefix("alice", job["id"]) + "files/"
+    store.put_bytes(prefix + "expts/run/submission.csv", b"id,label\n")
+    assert core.resolve_download("alice", job["id"], "submission.csv") == "expts/run/submission.csv"
+    store.put_bytes(prefix + "expts/submission.csv", b"top\n")
+    assert core.resolve_download("alice", job["id"], "submission.csv") == "expts/submission.csv"
+    store.put_bytes(prefix + "submission.csv", b"exact\n")
+    assert core.resolve_download("alice", job["id"], "submission.csv") == "submission.csv"
+    opened, size = core.open_file("alice", job["id"], "submission.csv")
+    try:
+        assert opened.read() == b"exact\n" and size == 6
+    finally:
+        opened.close()
+    store.put_bytes(prefix + "expts/other/notes.txt", b"n")
+    store.put_bytes(prefix + "expts/second/notes.txt", b"n2")
+    with pytest.raises(ApiError) as err:
+        core.resolve_download("alice", job["id"], "notes.txt")
+    assert err.value.status == 400 and "Multiple files" in err.value.message
+    with pytest.raises(ApiError) as missing:
+        core.resolve_download("alice", job["id"], "missing.csv")
+    assert missing.value.status == 404
+    with pytest.raises(ApiError) as bad:
+        core.resolve_download("alice", job["id"], "../secret")
+    assert bad.value.status == 400
 
 
 def test_cancel(core, cluster, make_snapshot):

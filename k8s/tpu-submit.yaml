@@ -172,6 +172,16 @@ spec:
               value: http://tpu-submit.__NAMESPACE__.svc.cluster.local:8080
             - name: HUB_API_URL
               value: http://hub:8081/hub/api
+            # Laptop CLI identity tokens. JupyterHub tokens do not use these.
+            # Add an IAP client id here only after `make submit-ingress`.
+            - name: OIDC_AUDIENCES
+              value: "tpu-submit"
+            - name: ALLOWED_EMAIL_DOMAINS
+              value: "andrew.cmu.edu"
+            - name: ALLOWED_EMAILS
+              value: ""
+            - name: ADMIN_EMAILS
+              value: ""
             - name: TPU_JOB_IMAGE
               value: __TPU_JOB_IMAGE__
             - name: STUDENT_BUCKET
