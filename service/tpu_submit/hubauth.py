@@ -5,11 +5,14 @@ and the token's scopes. Any token may identify itself there. Access is then limi
 tokens holding access:services (or access:services!service=<name>), which the hub
 config grants to every user's server token.
 
-Mode B, Google OIDC: a laptop runs `gcloud auth print-identity-token` and sends
-`Authorization: Bearer <jwt>`. The signature is checked with
+Mode B, Google OIDC: the laptop CLI signs in with the course OAuth client and sends
+`Authorization: Bearer <jwt>` (TAs may use a gcloud token when ALLOW_GCLOUD_TOKENS is on). The signature is checked with
 google.oauth2.id_token.verify_oauth2_token. The email must be verified and belong to
-an allowed domain or allowlist. The username is the local part, the same string
-JupyterHub stores after IAP login.
+an allowed domain or allowlist. The username is the local part for the primary (first)
+domain, the same string JupyterHub stored, and the full email for anyone else, so
+alice@gmail.com can never share alice@andrew.cmu.edu's jobs or files.
+
+Mode A is optional: without HUB_API_URL only Mode B is accepted.
 
 Job pods do not use either mode. They send a per-job bearer token to /internal/*.
 """
@@ -82,7 +85,7 @@ def _csv_lower(values) -> frozenset[str]:
 
 
 class GoogleOIDCAuth:
-    """Google identity tokens from `gcloud auth print-identity-token`."""
+    """Google ID tokens: the course sign-in client, or gcloud for TAs if enabled."""
 
     def __init__(self, audiences, domains, allowed_emails=(), admin_emails=(),
                  cache_seconds: int = 60, verifier=None):
@@ -150,14 +153,17 @@ class GoogleOIDCAuth:
             return None
         if email not in self.allowed_emails and domain not in self.domains:
             return None
-        # Same username JupyterHub keeps: the local part of the IAP email.
-        return {"name": local, "admin": email in self.admin_emails}
+        # Primary domain: the local part, as JupyterHub stored it. Everyone else: the
+        # whole email, so a short name on another domain cannot alias a student.
+        primary = self.domains[0] if self.domains else ""
+        name = local if domain == primary else email
+        return {"name": name, "admin": email in self.admin_emails}
 
 
 class DualAuth:
     """Hub tokens stay on Mode A. Bearer JWTs stay on Mode B and never hit the hub."""
 
-    def __init__(self, hub: HubAuth, oidc: GoogleOIDCAuth | None):
+    def __init__(self, hub: HubAuth | None, oidc: GoogleOIDCAuth | None):
         self.hub = hub
         self.oidc = oidc
 
@@ -169,4 +175,6 @@ class DualAuth:
             if self.oidc is None:
                 return None
             return self.oidc.user_for_token(token)
+        if self.hub is None:
+            return None
         return self.hub.user_for_token(token)

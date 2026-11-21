@@ -25,6 +25,10 @@ def _parse_datasets(raw: str) -> dict[str, str]:
     return out
 
 
+# Client id gcloud puts in `aud` for user accounts' ID tokens.
+GCLOUD_CLIENT_ID = "32555940559.apps.googleusercontent.com"
+
+
 @dataclass(frozen=True)
 class Settings:
     namespace: str
@@ -37,7 +41,8 @@ class Settings:
     tartan_bucket: str = ""
     tartan_mount_path: str = "/tartan/11785"
     shared_env_name: str = "idlf26jax"
-    hub_api_url: str = "http://hub:8081/hub/api"
+    # JupyterHub token auth. Empty (the default) accepts only Google ID tokens.
+    hub_api_url: str = ""
     service_name: str = "tpu-submit"
     require_access_scope: bool = True
     job_service_account: str = "tpu-job"
@@ -61,9 +66,12 @@ class Settings:
     reconcile_interval: int = 60
     spool_dir: str = "/tmp"
     port: int = 8080
-    # Laptop CLI: `gcloud auth print-identity-token --audiences=<one of these>`.
-    # Empty disables Google OIDC. JupyterHub tokens keep working either way.
+    # Accepted `aud` values: the course "Desktop app" OAuth client id the CLI signs in
+    # with. Empty disables Google OIDC.
     oidc_audiences: tuple[str, ...] = ("tpu-submit",)
+    # Also accept user ID tokens issued to gcloud (TA fallback). That audience is shared
+    # by every gcloud user and purpose, so it is off by default.
+    allow_gcloud_tokens: bool = False
     allowed_email_domains: tuple[str, ...] = ("andrew.cmu.edu",)
     allowed_emails: tuple[str, ...] = ()
     admin_emails: tuple[str, ...] = ()
@@ -87,7 +95,7 @@ class Settings:
             tartan_bucket=get("TARTAN_BUCKET", get("OCEAN_BUCKET")),
             tartan_mount_path=get("TARTAN_MOUNT_PATH", "/tartan/11785") or "/tartan/11785",
             shared_env_name=get("SHARED_ENV_NAME", "idlf26jax") or "idlf26jax",
-            hub_api_url=get("HUB_API_URL", "http://hub:8081/hub/api").rstrip("/"),
+            hub_api_url=get("HUB_API_URL").rstrip("/"),
             service_name=get("SERVICE_NAME", "tpu-submit"),
             require_access_scope=get("REQUIRE_ACCESS_SCOPE", "true").lower() in ("1", "true", "yes"),
             job_service_account=get("JOB_SERVICE_ACCOUNT", "tpu-job"),
@@ -119,6 +127,7 @@ class Settings:
             if "ALLOWED_EMAILS" in env else (),
             admin_emails=tuple(part.lower() for part in _csv(env["ADMIN_EMAILS"]))
             if "ADMIN_EMAILS" in env else (),
+            allow_gcloud_tokens=get("ALLOW_GCLOUD_TOKENS", "false").lower() in ("1", "true", "yes"),
         )
         if not settings.job_image:
             raise ValueError("TPU_JOB_IMAGE is required")
@@ -134,3 +143,8 @@ class Settings:
                 f"({', '.join(settings.datasets) or 'none configured'})"
             )
         return settings
+
+    @property
+    def accepted_audiences(self) -> tuple[str, ...]:
+        extra = (GCLOUD_CLIENT_ID,) if self.allow_gcloud_tokens else ()
+        return tuple(dict.fromkeys((*self.oidc_audiences, *extra)))

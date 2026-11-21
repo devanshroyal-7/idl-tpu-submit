@@ -27,15 +27,19 @@ async def main() -> None:
     from .cluster import KubeCluster
 
     core = Core(settings, build_store(settings), KubeCluster(settings.namespace))
-    hub = HubAuth(settings.hub_api_url, settings.service_name, settings.require_access_scope)
+    hub = None
+    if settings.hub_api_url:
+        hub = HubAuth(settings.hub_api_url, settings.service_name, settings.require_access_scope)
     oidc = None
-    if settings.oidc_audiences:
+    if settings.accepted_audiences:
         oidc = GoogleOIDCAuth(
-            settings.oidc_audiences,
+            settings.accepted_audiences,
             settings.allowed_email_domains,
             settings.allowed_emails,
             settings.admin_emails,
         )
+    if hub is None and oidc is None:
+        raise SystemExit("No auth configured: set OIDC_AUDIENCES (course OAuth client id) or HUB_API_URL")
     auth = DualAuth(hub, oidc)
     executor = ThreadPoolExecutor(max_workers=32)
     app = make_app(core, auth, settings, executor)

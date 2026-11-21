@@ -101,7 +101,7 @@ def test_oidc_wrong_domain_is_refused():
 
 def test_oidc_allowlisted_email_outside_domain():
     auth = _oidc(lambda token, audience: _claims("Ta@gmail.com"), allowed=("ta@gmail.com",))
-    assert auth.user_for_token(JWT) == {"name": "ta", "admin": False}
+    assert auth.user_for_token(JWT) == {"name": "ta@gmail.com", "admin": False}
 
 
 def test_oidc_admin_email():
@@ -202,3 +202,25 @@ def test_settings_oidc_defaults_and_overrides():
 
     disabled = Settings.from_env({**base, "OIDC_AUDIENCES": ""})
     assert disabled.oidc_audiences == ()
+
+
+def test_other_domain_cannot_alias_a_student():
+    student = _oidc(lambda token, audience: _claims("alice@andrew.cmu.edu"))
+    outsider = _oidc(lambda token, audience: _claims("alice@gmail.com"), allowed=("alice@gmail.com",))
+    assert student.user_for_token(JWT)["name"] == "alice"
+    assert outsider.user_for_token(JWT)["name"] == "alice@gmail.com"
+
+
+def test_hub_is_optional():
+    dual = DualAuth(None, None)
+    assert dual.user_for_token("opaque-hub-token", "token") is None
+
+
+def test_gcloud_audience_only_when_allowed():
+    base = {"NAMESPACE": "cmu-idl", "TPU_JOB_IMAGE": "img", "STUDENT_BUCKET": "bucket",
+            "OIDC_AUDIENCES": "course.apps.googleusercontent.com"}
+    off = Settings.from_env(base)
+    assert off.accepted_audiences == ("course.apps.googleusercontent.com",)
+    assert off.hub_api_url == ""
+    on = Settings.from_env({**base, "ALLOW_GCLOUD_TOKENS": "true"})
+    assert on.accepted_audiences == ("course.apps.googleusercontent.com", "32555940559.apps.googleusercontent.com")
