@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# shared-tpu-notebooks: Common Bash Utility Library
+# idl-tpu-submit: common bash library
 # ==============================================================================
 # Sourced by infrastructure automation scripts in scripts/ to provide:
 #   1. Automatic configuration loading from config.env (if present)
@@ -27,91 +27,66 @@ if [[ -f "${REPO_ROOT}/config.env" ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 2. Standard Variables & Defaults
+# 2. Standard Variables & Defaults (override any of these in config.env)
 # ------------------------------------------------------------------------------
 PROJECT="${PROJECT:-${GCP_PROJECT:-}}"
 REGION="${REGION:-us-west4}"
 CLUSTER="${CLUSTER:-tpu-notebooks}"
 NAMESPACE="${NAMESPACE:-${NS:-cmu-idl}}"
 
+# Cluster sizing (02_create_cluster.sh, 07_warm_pool.sh)
 STUDENTS="${STUDENTS:-40}"
 POOL_CHIPS="${POOL_CHIPS:-32}"
 WARM="${WARM:-1}"
 CHIP_HR="${CHIP_HR:-1.35}"
-
 TPU_ACCELERATOR="${TPU_ACCELERATOR:-tpu-v5-lite-podslice}"
 TPU_TOPOLOGY="${TPU_TOPOLOGY:-1x1}"
-TPU_IMAGE="${TPU_IMAGE:-us-docker.pkg.dev/cloud-tpu-images/jax-ai-image/tpu:latest}"
 
-# Central Tartan course storage (mounted at /tartan/11785 and /ocean)
-TARTAN_BUCKET="${TARTAN_BUCKET:-${OCEAN_BUCKET:-${PROJECT}-tartan}}"
-TARTAN_URI="${TARTAN_URI:-gs://${TARTAN_BUCKET}}"
+# Stock image every TPU job runs. Pin a tag: the TPU env below is built against it.
+TPU_BASE_IMAGE="${TPU_BASE_IMAGE:-us-docker.pkg.dev/cloud-tpu-images/jax-ai-image/tpu:latest}"
+TPU_IMAGE="${TPU_IMAGE:-${TPU_BASE_IMAGE}}"
+
+# Tartan course storage, mounted read-only in jobs at /tartan/11785 (and /ocean)
+TARTAN_BUCKET="${TARTAN_BUCKET:-${OCEAN_BUCKET:-cmu-idl-ocean}}"
 TARTAN_MOUNT_PATH="${TARTAN_MOUNT_PATH:-/tartan/11785}"
+OCEAN_BUCKET="${TARTAN_BUCKET}"   # older name
 
-# Aliases for backward compatibility
-OCEAN_BUCKET="${TARTAN_BUCKET}"
-OCEAN_URI="${TARTAN_URI}"
-
-DATA_URI="${DATA_URI:-gs://${TARTAN_BUCKET}/datasets}"
-CKPT_ROOT="${CKPT_ROOT:-gs://${TARTAN_BUCKET}/checkpoints}"
-SUBMISSION_ROOT="${SUBMISSION_ROOT:-gs://${TARTAN_BUCKET}/submissions}"
-SECRET_NAME="${SECRET_NAME:-course-secrets}"
-
-# Zero-rebuild shared Python environment on Tartan storage
-SINGLEUSER_IMAGE="${SINGLEUSER_IMAGE:-quay.io/jupyter/scipy-notebook}"
-SINGLEUSER_IMAGE_TAG="${SINGLEUSER_IMAGE_TAG:-2024-11-11}"
+# Shared Python envs on Tartan (09_setup_shared_env.sh). TPU_ENV_NAME is the one jobs
+# run; build a new name for every change so running jobs never see a half-built env.
 SHARED_ENV_NAME="${SHARED_ENV_NAME:-idlf26jax}"
+TPU_ENV_NAME="${TPU_ENV_NAME:-}"
 REQUIREMENTS_FILE="${REQUIREMENTS_FILE:-requirements.txt}"
-SHARED_ENV_DIR="${SHARED_ENV_DIR:-${TARTAN_MOUNT_PATH}/envs/${SHARED_ENV_NAME}}"
 ENV_BUILDER_CPU="${ENV_BUILDER_CPU:-2}"
 ENV_BUILDER_MEMORY="${ENV_BUILDER_MEMORY:-8Gi}"
 ENV_BUILDER_STORAGE="${ENV_BUILDER_STORAGE:-5Gi}"
+# Image whose Python the env is built from (BASE_IMAGE= on the make line wins).
+SINGLEUSER_IMAGE="${SINGLEUSER_IMAGE:-quay.io/jupyter/scipy-notebook}"
+SINGLEUSER_IMAGE_TAG="${SINGLEUSER_IMAGE_TAG:-2024-11-11}"
 
-# Images built by 01_build_image.sh (tpu-job and tpu-submit).
-COURSE_REGISTRY="${COURSE_REGISTRY:-${REGION}-docker.pkg.dev/${PROJECT}/course-images}"
-NOTEBOOK_IMAGE="${NOTEBOOK_IMAGE:-${SINGLEUSER_IMAGE}:${SINGLEUSER_IMAGE_TAG}}"
-TPU_JOB_IMAGE="${TPU_JOB_IMAGE:-${COURSE_REGISTRY}/tpu-job:latest}"
-SUBMIT_IMAGE="${SUBMIT_IMAGE:-${COURSE_REGISTRY}/tpu-submit:latest}"
-
-# TPU submission service and its storage (12_setup_storage.sh, 03_deploy_hub.sh).
+# tpu-submit service (12_setup_storage.sh, 03_deploy_submit.sh)
 STUDENT_BUCKET="${STUDENT_BUCKET:-${PROJECT}-tpu-runs}"
 DATASET_BUCKET="${DATASET_BUCKET:-${TARTAN_BUCKET}}"
 DATASETS="${DATASETS:-}"
 DEFAULT_DATASET="${DEFAULT_DATASET:-}"
 MAX_JOB_HOURS="${MAX_JOB_HOURS:-8}"
 CHIP_HOUR_BUDGET="${CHIP_HOUR_BUDGET:-0}"
+MAX_ACTIVE_JOBS="${MAX_ACTIVE_JOBS:-1}"
 JOB_DISK="${JOB_DISK:-100Gi}"
 RUNS_RETENTION_DAYS="${RUNS_RETENTION_DAYS:-120}"
 
+# Who may sign in (course "Desktop app" OAuth client; see docs/setup.md)
+OAUTH_CLIENT_ID="${OAUTH_CLIENT_ID:-}"
+OAUTH_CLIENT_SECRET="${OAUTH_CLIENT_SECRET:-}"
+ALLOWED_EMAIL_DOMAINS="${ALLOWED_EMAIL_DOMAINS:-andrew.cmu.edu}"
+ALLOWED_EMAILS="${ALLOWED_EMAILS:-}"
+ADMIN_EMAILS="${ADMIN_EMAILS:-}"
+# TA testing over port-forward with a plain gcloud login. Keep false in class.
+ALLOW_GCLOUD_TOKENS="${ALLOW_GCLOUD_TOKENS:-false}"
+
+# Public hostname for tpu-submit (14_expose_submit.sh); empty uses submit.<ip>.nip.io
 DOMAIN="${DOMAIN:-}"
-STUDENT_GROUP="${STUDENT_GROUP:-}"
-TA_GROUP="${TA_GROUP:-}"
-ADMIN_USERS="${ADMIN_USERS:-}"
-CULL_ADMIN_USERS="${CULL_ADMIN_USERS:-false}"
-TEST_ACCOUNTS="${TEST_ACCOUNTS:-}"
-
-# Central Tartan course storage (legacy equivalent: cmu-idl-ocean / ocean)
-TARTAN_BUCKET="${TARTAN_BUCKET:-${OCEAN_BUCKET:-cmu-idl-ocean}}"
-TARTAN_URI="${TARTAN_URI:-gs://${TARTAN_BUCKET}}"
-TARTAN_MOUNT_PATH="${TARTAN_MOUNT_PATH:-/tartan/11785}"
-
-# Aliases for backward compatibility
-OCEAN_BUCKET="${TARTAN_BUCKET}"
-OCEAN_URI="${TARTAN_URI}"
-
-DATA_URI="${DATA_URI:-gs://${TARTAN_BUCKET}/datasets}"
-CKPT_ROOT="${CKPT_ROOT:-gs://${TARTAN_BUCKET}/checkpoints}"
-SUBMISSION_ROOT="${SUBMISSION_ROOT:-gs://${TARTAN_BUCKET}/submissions}"
-SECRET_NAME="${SECRET_NAME:-course-secrets}"
-
-SINGLEUSER_IMAGE="${SINGLEUSER_IMAGE:-quay.io/jupyter/scipy-notebook}"
-SINGLEUSER_IMAGE_TAG="${SINGLEUSER_IMAGE_TAG:-2024-11-11}"
-SHARED_ENV_NAME="${SHARED_ENV_NAME:-idlf26jax}"
-REQUIREMENTS_FILE="${REQUIREMENTS_FILE:-requirements.txt}"
-SHARED_ENV_DIR="${SHARED_ENV_DIR:-${TARTAN_MOUNT_PATH}/envs/${SHARED_ENV_NAME}}"
-ENV_BUILDER_CPU="${ENV_BUILDER_CPU:-2}"
-ENV_BUILDER_MEMORY="${ENV_BUILDER_MEMORY:-8Gi}"
-ENV_BUILDER_STORAGE="${ENV_BUILDER_STORAGE:-5Gi}"
+# What students' tpu_course.json points at (printed by make expose)
+SUBMIT_URL="${SUBMIT_URL:-}"
 
 # GKE Cluster Context Identifier
 GKE_CTX="gke_${PROJECT}_${REGION}_${CLUSTER}"
@@ -192,7 +167,10 @@ ensure_k8s_context() {
   require_project
   check_prereqs gcloud kubectl
 
-  if ! kubectl config get-contexts -o name 2>/dev/null | grep -qx "${GKE_CTX}"; then
+  # Fetch credentials when the context is missing, and also when it stopped answering:
+  # the control-plane IP can change, which leaves a stale kubeconfig that just times out.
+  if ! kubectl config get-contexts -o name 2>/dev/null | grep -qx "${GKE_CTX}" \
+     || ! kubectl --context="${GKE_CTX}" --request-timeout=10s get --raw=/version >/dev/null 2>&1; then
     log_info "Fetching GKE cluster credentials for '${CLUSTER}' in '${REGION}'..."
     gcloud container clusters get-credentials "${CLUSTER}" \
       --region="${REGION}" --project="${PROJECT}" >/dev/null 2>&1

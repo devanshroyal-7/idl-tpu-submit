@@ -1,40 +1,28 @@
-# The TPU submission service and Tartan storage identities. Applied by
-# scripts/03_deploy_hub.sh, which fills in the __PLACEHOLDERS__ from config.env.
+# The TPU submission service: the only thing that creates student Jobs.
 #
-# tpu-submit is the only pod in the namespace that can create Jobs. Students talk to it
-# with their JupyterHub token; it builds every Job from one fixed template (see
-# services/tpu-submit/tpu_submit/jobspec.py). Students have no Kubernetes RBAC at all.
+# Applied by scripts/03_deploy_submit.sh, which fills in the __PLACEHOLDERS__ from
+# config.env and creates the two ConfigMaps this needs:
+#   tpu-submit-code   service/tpu_submit/*.py and service/requirements.txt
+#   tpu-entrypoint    job/tpu_entrypoint.py, mounted into every TPU job at /opt/tpu
 #
-# Four Kubernetes service accounts, bound via Workload Identity in scripts/12_setup_storage.sh:
-#   tpu-submit    objectAdmin on STUDENT_BUCKET, objectViewer on TARTAN_BUCKET
-#   tpu-job       objectViewer on TARTAN_BUCKET & DATASET_BUCKET; runs student code on TPU
-#   student       objectViewer on TARTAN_BUCKET (read-only /tartan/11785 mount in notebooks)
-#   tartan-admin  objectAdmin on TARTAN_BUCKET (staff/admin pods and make shared-env)
+# No course images. The service runs on python:3.12-slim; an initContainer pip-installs
+# its five dependencies into an emptyDir. Jobs run the stock JAX TPU image with the
+# shared env on Tartan (service/tpu_submit/jobspec.py). Students have no Kubernetes
+# access at all: they sign in with Google and talk to this service over HTTPS.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: tpu-submit
   namespace: __NAMESPACE__
 ---
+# TPU job pods. Workload Identity gives read access to Tartan and the dataset bucket
+# (scripts/12_setup_storage.sh); no Kubernetes RBAC and no token mounted.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: tpu-job
   namespace: __NAMESPACE__
 automountServiceAccountToken: false
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: student
-  namespace: __NAMESPACE__
-automountServiceAccountToken: false
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: tartan-admin
-  namespace: __NAMESPACE__
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -72,60 +60,6 @@ subjects:
     name: tpu-submit
     namespace: __NAMESPACE__
 ---
-# Allows staff running hub_admin.py inside the Admin Workstation profile (or via kubectl)
-# to inspect/expand student PVCs and update the cmu-user-overrides ConfigMap.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: tartan-admin
-  namespace: __NAMESPACE__
-rules:
-  - apiGroups: [""]
-    resources: ["persistentvolumeclaims"]
-    verbs: ["get", "list", "watch", "patch", "update"]
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["get", "list", "watch", "create", "patch", "update"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: tartan-admin
-  namespace: __NAMESPACE__
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: tartan-admin
-subjects:
-  - kind: ServiceAccount
-    name: tartan-admin
-    namespace: __NAMESPACE__
----
-# Allows JupyterHub's unified_pre_spawn_hook to read the cmu-user-overrides ConfigMap.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: hub-configmap-reader
-  namespace: __NAMESPACE__
-rules:
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["get", "list", "watch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: hub-configmap-reader
-  namespace: __NAMESPACE__
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: hub-configmap-reader
-subjects:
-  - kind: ServiceAccount
-    name: hub
-    namespace: __NAMESPACE__
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -134,9 +68,9 @@ metadata:
   labels:
     app.kubernetes.io/name: tpu-submit
 spec:
-  # One replica. The one-active-job rule is enforced with an in-process lock, and the
-  # reconcile loop assumes it is the only writer of meta.json.
   replicas: 1
+  # Job state lives in the bucket and in Kubernetes, but the spool is per pod and the
+  # reconciler assumes one writer. Recreate avoids two at once.
   strategy:
     type: Recreate
   selector:
@@ -146,11 +80,12 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: tpu-submit
-        # Lets the z2jh hub NetworkPolicy accept /hub/api/user calls from this pod.
-        hub.jupyter.org/network-access-hub: "true"
+      annotations:
+        # Changes whenever the code or settings change, so apply rolls the pod.
+        tpu-submit/revision: "__REVISION__"
     spec:
       serviceAccountName: tpu-submit
-      priorityClassName: jupyterhub-core
+      priorityClassName: platform-core
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
@@ -158,89 +93,86 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: deps
+          image: python:3.12-slim
+          command: ["python", "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check",
+                    "--target", "/deps", "-r", "/app/requirements.txt"]
+          env:
+            - name: HOME
+              value: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 500m, memory: 512Mi, ephemeral-storage: 1Gi}
+            limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 1Gi}
+          volumeMounts:
+            - {name: deps, mountPath: /deps}
+            - {name: code, mountPath: /app/requirements.txt, subPath: requirements.txt}
+            - {name: tmp, mountPath: /tmp}
       containers:
         - name: tpu-submit
-          image: __SUBMIT_IMAGE__
-          imagePullPolicy: Always
+          image: python:3.12-slim
+          command: ["python", "-m", "tpu_submit"]
+          workingDir: /app
           ports:
             - name: http
               containerPort: 8080
           env:
-            - name: NAMESPACE
-              value: __NAMESPACE__
-            - name: PUBLIC_URL
-              value: http://tpu-submit.__NAMESPACE__.svc.cluster.local:8080
-            - name: HUB_API_URL
-              value: http://hub:8081/hub/api
-            # Laptop CLI identity tokens. JupyterHub tokens do not use these.
-            # Add an IAP client id here only after `make submit-ingress`.
-            - name: OIDC_AUDIENCES
-              value: "tpu-submit"
-            - name: ALLOWED_EMAIL_DOMAINS
-              value: "andrew.cmu.edu"
-            - name: ALLOWED_EMAILS
-              value: ""
-            - name: ADMIN_EMAILS
-              value: ""
-            - name: TPU_JOB_IMAGE
-              value: __TPU_JOB_IMAGE__
-            - name: STUDENT_BUCKET
-              value: __STUDENT_BUCKET__
-            - name: TARTAN_BUCKET
-              value: "__TARTAN_BUCKET__"
-            - name: SHARED_ENV_NAME
-              value: "__SHARED_ENV_NAME__"
-            - name: DATASETS
-              value: "__DATASETS__"
-            - name: DEFAULT_DATASET
-              value: "__DEFAULT_DATASET__"
-            - name: TPU_ACCELERATOR
-              value: __TPU_ACCELERATOR__
-            - name: TPU_TOPOLOGY
-              value: "__TPU_TOPOLOGY__"
-            - name: MAX_JOB_HOURS
-              value: "__MAX_JOB_HOURS__"
-            - name: CHIP_HOUR_BUDGET
-              value: "__CHIP_HOUR_BUDGET__"
-            - name: JOB_DISK
-              value: __JOB_DISK__
-            - name: SPOOL_DIR
-              value: /spool
-            # The root filesystem is read-only; anything that wants a cache dir gets /tmp.
-            - name: HOME
-              value: /tmp
+            - {name: PYTHONPATH, value: "/app:/deps"}
+            - {name: PYTHONUNBUFFERED, value: "1"}
+            - {name: NAMESPACE, value: __NAMESPACE__}
+            - {name: PUBLIC_URL, value: "http://tpu-submit.__NAMESPACE__.svc.cluster.local:8080"}
+            # Course "Desktop app" OAuth client id the CLI signs in with.
+            - {name: OIDC_AUDIENCES, value: "__OAUTH_CLIENT_ID__"}
+            - {name: ALLOW_GCLOUD_TOKENS, value: "__ALLOW_GCLOUD_TOKENS__"}
+            - {name: ALLOWED_EMAIL_DOMAINS, value: "__ALLOWED_EMAIL_DOMAINS__"}
+            - {name: ALLOWED_EMAILS, value: "__ALLOWED_EMAILS__"}
+            - {name: ADMIN_EMAILS, value: "__ADMIN_EMAILS__"}
+            - {name: TPU_BASE_IMAGE, value: "__TPU_BASE_IMAGE__"}
+            - {name: TPU_ENV_NAME, value: "__TPU_ENV_NAME__"}
+            - {name: STUDENT_BUCKET, value: "__STUDENT_BUCKET__"}
+            - {name: TARTAN_BUCKET, value: "__TARTAN_BUCKET__"}
+            - {name: DATASETS, value: "__DATASETS__"}
+            - {name: DEFAULT_DATASET, value: "__DEFAULT_DATASET__"}
+            - {name: TPU_ACCELERATOR, value: "__TPU_ACCELERATOR__"}
+            - {name: TPU_TOPOLOGY, value: "__TPU_TOPOLOGY__"}
+            - {name: MAX_JOB_HOURS, value: "__MAX_JOB_HOURS__"}
+            - {name: CHIP_HOUR_BUDGET, value: "__CHIP_HOUR_BUDGET__"}
+            - {name: MAX_ACTIVE_JOBS, value: "__MAX_ACTIVE_JOBS__"}
+            - {name: JOB_DISK, value: "__JOB_DISK__"}
+            - {name: SPOOL_DIR, value: /spool}
+            - {name: HOME, value: /tmp}
           readinessProbe:
-            httpGet:
-              path: /healthz
-              port: http
+            httpGet: {path: /healthz, port: http}
             periodSeconds: 10
           livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
+            httpGet: {path: /healthz, port: http}
             periodSeconds: 30
             failureThreshold: 4
           resources:
-            requests:
-              cpu: 500m
-              memory: 2Gi
-              ephemeral-storage: 4Gi
-            limits:
-              cpu: "2"
-              memory: 2Gi
-              ephemeral-storage: 4Gi
+            requests: {cpu: 500m, memory: 2Gi, ephemeral-storage: 4Gi}
+            limits: {cpu: "2", memory: 2Gi, ephemeral-storage: 4Gi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: spool
-              mountPath: /spool
-            - name: tmp
-              mountPath: /tmp
+            - {name: code, mountPath: /app/tpu_submit, readOnly: true}
+            - {name: deps, mountPath: /deps, readOnly: true}
+            - {name: spool, mountPath: /spool}
+            - {name: tmp, mountPath: /tmp}
       volumes:
-        # Snapshot uploads wait here until they are checked and copied to the bucket.
+        - name: code
+          configMap:
+            name: tpu-submit-code
+        - name: deps
+          emptyDir:
+            sizeLimit: 512Mi
         - name: spool
           emptyDir:
             sizeLimit: 3Gi
@@ -261,9 +193,8 @@ spec:
       port: 8080
       targetPort: http
 ---
-# Only student notebooks and TPU job pods may connect. The notebooks' own egress policy
-# (singleuser.networkPolicy in jupyterhub-values.yaml) also names this pod, because z2jh
-# denies private destinations by default.
+# In-cluster callers: only TPU job pods (log and file uploads on /internal/*).
+# The public path is opened by the second policy in k8s/ingress-tpu-submit.yaml.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -276,9 +207,6 @@ spec:
   policyTypes: ["Ingress"]
   ingress:
     - from:
-        - podSelector:
-            matchLabels:
-              component: singleuser-server
         - podSelector:
             matchLabels:
               app.kubernetes.io/managed-by: tpu-submit

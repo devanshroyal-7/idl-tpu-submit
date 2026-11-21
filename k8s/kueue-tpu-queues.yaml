@@ -71,11 +71,11 @@ spec:
         # capacity. Two flavors at 4 each is an 8-chip section, not a 4-chip section
         # with an overflow lane. 02_create_cluster.sh computes these as
         # POOL_CHIPS / sections / flavors for that reason.
-        - name: v5e-ondemand
+        - name: v5e-flex
           resources:
             - name: "google.com/tpu"
               nominalQuota: 4
-        - name: v5e-flex
+        - name: v5e-ondemand
           resources:
             - name: "google.com/tpu"
               nominalQuota: 4

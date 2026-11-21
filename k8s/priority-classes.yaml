@@ -29,7 +29,8 @@
 # So chips yield and notebooks do not. Before this file everything ran at priority 0, which
 # meant a TPU job and a student's session were equally disposable. That was backwards.
 #
-#   jupyterhub-core   900000   hub and proxy. Losing the proxy cuts off every live session.
+#   platform-core     900000   tpu-submit. Every student's submit, logs, and downloads go through it.
+#   jupyterhub-core   900000   legacy hub and proxy; delete with the hub.
 #   student-notebook  800000   someone is sitting here. Protect it.
 #   student-tpu-job      100   fungible. Kueue re-queues it and the student waits.
 #   tpu-warm             -10   exists to be evicted. See tpu-warm-pool.yaml.
@@ -46,6 +47,14 @@
 #
 # 100 is deliberately above GKE's -10 expendable cutoff. Below that the autoscaler stops
 # building nodes for pending pods, and student TPU jobs would never get capacity at all.
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: platform-core
+value: 900000
+globalDefault: false
+description: "tpu-submit. Every student's submit, logs, and downloads go through it."
 ---
 apiVersion: scheduling.k8s.io/v1
 kind: PriorityClass

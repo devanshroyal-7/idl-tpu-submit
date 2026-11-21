@@ -3,30 +3,22 @@
 # Script: 13_smoke_submit.sh
 # Description: One real job through the TPU submission service, end to end.
 #
-# `make smoke` proves a chip can run a pod. This proves the student path: upload a
-# script folder, queue, run on a v5e chip through the job wrapper, stream the log,
-# upload expts/, and download it again. It uses the same submit_tpu.py students use.
-#
-# It talks to the service through a port-forward, as you, with a JupyterHub API token:
-#   1. Open https://<your hub>/hub/token, request a token (default permissions), copy it.
-#   2. HUB_TOKEN=... make smoke-submit
-# Set SMOKE_DATASET=<name> to also check that dataset unpacks on the chip.
+# Uploads a tiny script folder, queues it, runs it on a v5e chip through the job
+# wrapper, streams the log, and downloads expts/ again, with the same submit_tpu.py
+# students use. It reaches the service through a port-forward, signed in as you:
+#   * with the course client: TPU_OAUTH_CLIENT_ID/SECRET set and `submit_tpu.py login` done
+#   * or a plain gcloud login, if tpu-submit runs with ALLOW_GCLOUD_TOKENS=true
+# Set SMOKE_DATASET=<name> to also check that dataset is mounted on the chip.
 # ==============================================================================
-
 source "$(dirname "$0")/common.sh"
 check_prereqs kubectl python3 curl
 ensure_k8s_context
 
-if [[ -z "${HUB_TOKEN:-}" ]]; then
-  log_error "HUB_TOKEN is not set."
-  echo "       Create one at https://<your hub>/hub/token, then: HUB_TOKEN=... make smoke-submit" >&2
-  exit 1
-fi
 python3 -c "import requests" 2>/dev/null || { log_error "python3 needs requests (pip install requests)"; exit 1; }
 
 PORT="${SMOKE_PORT:-18080}"
 WORK=$(mktemp -d)
-kubectl -n "${NAMESPACE}" port-forward svc/tpu-submit "${PORT}:8080" >"${WORK}/pf.log" 2>&1 &
+kubectl --context="${GKE_CTX}" -n "${NAMESPACE}" port-forward svc/tpu-submit "${PORT}:8080" >"${WORK}/pf.log" 2>&1 &
 PF=$!
 trap 'kill ${PF} 2>/dev/null; rm -rf "${WORK}"' EXIT
 for _ in $(seq 1 30); do
@@ -39,8 +31,10 @@ log_header "Submitting a smoke job through tpu-submit"
 mkdir -p "${WORK}/smoke"
 cat > "${WORK}/smoke/hello.py" <<'PY'
 import os, pathlib
+import sys
 import jax
 dev = jax.devices()[0]
+print("python:", sys.executable)
 print("devices:", jax.devices())
 assert dev.platform == "tpu", f"expected a TPU, got {dev.platform}"
 root = os.environ.get("DATA_ROOT")
@@ -52,8 +46,8 @@ out.mkdir(parents=True, exist_ok=True)
 print("smoke ok")
 PY
 
-TPU_SUBMIT_URL="http://127.0.0.1:${PORT}" JUPYTERHUB_API_TOKEN="${HUB_TOKEN}" \
-PYTHONPATH="${REPO_ROOT}/notebooks" SMOKE_WORK="${WORK}" python3 - <<'PY'
+env -u JUPYTERHUB_API_TOKEN TPU_SUBMIT_URL="http://127.0.0.1:${PORT}" \
+PYTHONPATH="${REPO_ROOT}/client" SMOKE_WORK="${WORK}" python3 - <<'PY'
 import os, sys
 from pathlib import Path
 import submit_tpu

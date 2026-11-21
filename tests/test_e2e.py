@@ -187,7 +187,8 @@ def test_http_access_rules(client, homework, tmp_path):
     job = submit_tpu.submit(str(homework / "train.py"))
 
     assert requests.get(f"{url}/api/jobs").status_code == 401
-    assert requests.get(f"{url}/api/jobs", headers={"Authorization": "token nope"}).status_code == 403
+    # Rejected tokens are 401 so the CLI refreshes an expired sign-in once.
+    assert requests.get(f"{url}/api/jobs", headers={"Authorization": "token nope"}).status_code == 401
 
     bob = {"Authorization": "token tok-bob"}
     assert requests.get(f"{url}/api/jobs/{job.id}", headers=bob).status_code == 404

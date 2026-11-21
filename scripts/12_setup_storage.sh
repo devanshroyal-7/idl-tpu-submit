@@ -18,7 +18,8 @@
 #   tpu-submit      objectAdmin on STUDENT_BUCKET, objectViewer on TARTAN_BUCKET
 #   tpu-job         objectViewer on TARTAN_BUCKET & DATASET_BUCKET (runs on TPU)
 #   student         objectViewer on TARTAN_BUCKET (mounts /tartan/11785 read-only)
-#   tartan-admin    objectAdmin on TARTAN_BUCKET (staff pods & make shared-env)
+#   tartan-admin    objectAdmin on TARTAN_BUCKET (legacy hub staff pods & make shared-env)
+#   env-builder     objectAdmin on TARTAN_BUCKET (make tpu-env writes envs/<name>)
 #
 # Usage:
 #   make storage                                          buckets + bindings
@@ -98,6 +99,10 @@ EOF
   gcloud storage buckets add-iam-policy-binding "gs://${TARTAN_BUCKET}" \
     --member="$(principal tartan-admin)" --role=roles/storage.objectAdmin >/dev/null
 
+  log_info "env-builder (make tpu-env) -> objectAdmin on gs://${TARTAN_BUCKET}"
+  gcloud storage buckets add-iam-policy-binding "gs://${TARTAN_BUCKET}" \
+    --member="$(principal env-builder)" --role=roles/storage.objectAdmin >/dev/null
+
   log_success "buckets and Workload Identity bindings ready"
   echo
   echo "IAM changes can take a few minutes to reach the GKE metadata server."
@@ -141,7 +146,7 @@ upload() {
   log_success "uploaded"
   gcloud storage ls -l "${dest}"
   echo
-  echo "Add this to config.env, then run make hub to restart the service with it:"
+  echo "Add this to config.env, then run make deploy to restart the service with it:"
   echo "    DATASETS=\"${name}=${dest}\"     # comma-separate several: a=gs://...,b=gs://..."
   echo "    DEFAULT_DATASET=\"${name}\""
   echo

@@ -84,10 +84,33 @@ for i in $(seq 1 60); do
   sleep 5
 done
 
-# Priority classes must exist before the hub is installed. 03_deploy_hub.sh references
-# jupyterhub-core and student-notebook, and Kubernetes rejects a pod whose
-# priorityClassName does not resolve. Applying these by hand during development and
-# forgetting to wire them in here is what broke `make hub` for a user.
+# A job admitted to a flavor whose nodes never arrive (a zone stockout) would hold
+# its quota forever. waitForPodsReady evicts it after KUEUE_PODS_READY_TIMEOUT and
+# requeues it with backoff, so it can be admitted again (possibly to another flavor).
+log_header "Kueue waitForPodsReady (${KUEUE_PODS_READY_TIMEOUT:=10m})"
+CFG=$("${K[@]}" -n kueue-system get configmap kueue-manager-config \
+        -o jsonpath='{.data.controller_manager_config\.yaml}')
+if grep -q '^waitForPodsReady:' <<<"${CFG}"; then
+  log_info "already configured"
+else
+  NEW_CFG=$(printf '%s\n%s\n' "${CFG}" "waitForPodsReady:
+  timeout: ${KUEUE_PODS_READY_TIMEOUT}
+  blockAdmission: false
+  requeuingStrategy:
+    timestamp: Eviction
+    backoffBaseSeconds: 60
+    backoffMaxSeconds: 1800")
+  "${K[@]}" -n kueue-system create configmap kueue-manager-config \
+    --from-literal=controller_manager_config.yaml="${NEW_CFG}" --dry-run=client -o yaml \
+    | "${K[@]}" apply -f - >/dev/null
+  "${K[@]}" -n kueue-system rollout restart deploy/kueue-controller-manager >/dev/null
+  "${K[@]}" -n kueue-system rollout status deploy/kueue-controller-manager --timeout=300s
+  log_success "stuck admissions are released after ${KUEUE_PODS_READY_TIMEOUT}"
+fi
+
+# Priority classes must exist before tpu-submit is deployed (it runs at platform-core
+# and its jobs at student-tpu-job); Kubernetes rejects a pod whose priorityClassName
+# does not resolve.
 log_header "Applying PriorityClasses and ResourceFlavors"
 "${K[@]}" apply -f "$(dirname "$0")/../k8s/priority-classes.yaml"
 "${K[@]}" apply -f "$(dirname "$0")/../k8s/kueue-tpu-queues.yaml"
@@ -122,12 +145,14 @@ spec:
   queueingStrategy: BestEffortFIFO
   resourceGroups:
     - coveredResources: ["google.com/tpu"]
+      # Flex first: DWS flex-start capacity is cheaper and was available in us-west4-a
+      # when on-demand v5e was stocked out. On-demand takes the overflow.
       flavors:
-        - name: v5e-ondemand
+        - name: v5e-flex
           resources:
             - name: "google.com/tpu"
               nominalQuota: ${PER}
-        - name: v5e-flex
+        - name: v5e-ondemand
           resources:
             - name: "google.com/tpu"
               nominalQuota: ${PER}

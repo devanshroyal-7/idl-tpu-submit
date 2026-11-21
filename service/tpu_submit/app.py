@@ -1,6 +1,7 @@
 """HTTP API.
 
-Students (JupyterHub token in "Authorization: token ..."):
+Students ("Authorization: Bearer <Google ID token>" from `submit_tpu.py login`;
+legacy notebooks: "Authorization: token <JupyterHub token>"):
 
     GET    /api/me                         usage, budget, datasets
     POST   /api/preflight                  validate a spec without uploading anything
@@ -127,18 +128,15 @@ class UserBase(Base):
         scheme, _, token = header.partition(" ")
         scheme = scheme.lower()
         if scheme not in ("token", "bearer") or not token.strip():
-            raise ApiError(
-                401,
-                "Missing token. Notebooks send a JupyterHub token. "
-                "Laptops send a Google identity token: gcloud auth print-identity-token.",
-            )
+            raise ApiError(401, "Not signed in. Run: python submit_tpu.py login")
         caller = await self.run(self.auth.user_for_token, token.strip(), scheme)
         if caller is None:
+            # 401, not 403: an expired token lands here too, and the client refreshes
+            # its sign-in once on 401 before giving up.
             raise ApiError(
-                403,
-                "This token cannot use the TPU submission service. "
-                "Notebooks need a JupyterHub token with access to tpu-submit. "
-                "Laptops need a Google identity token for an allowed email.",
+                401,
+                "Your sign-in was not accepted. Run `python submit_tpu.py login` with your "
+                "course Google account; if it still fails, your email is not on the roster.",
             )
         self.caller = caller
         target = self.get_query_argument("user", None)

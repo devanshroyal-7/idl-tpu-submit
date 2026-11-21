@@ -3,7 +3,8 @@
     python train.py --config config.yaml --smoke-test   # CPU, two batches, then exit
     python train.py --config config.yaml                # full run (TPU on the cluster)
 
-Smoke test forces JAX_PLATFORMS=cpu before JAX is imported. Full runs log with tqdm
+On a laptop the smoke test forces JAX_PLATFORMS=cpu before JAX is imported; inside a
+TPU job (TPU_JOB_ID is set) it runs on the chip, so the same flag checks the TPU path. Full runs log with tqdm
 (mininterval 2s, so the streamed log stays readable), optional wandb, and an Orbax V1
 checkpoint under checkpoint_dir. submission.csv is written under expts/ so
 `submit_tpu.py download JOB --file submission.csv` can fetch it.
@@ -17,8 +18,8 @@ import sys
 from pathlib import Path
 
 
-if "--smoke-test" in sys.argv:
-    os.environ["JAX_PLATFORMS"] = "cpu"
+if "--smoke-test" in sys.argv and not os.environ.get("TPU_JOB_ID"):
+    os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 import jax
 import jax.numpy as jnp

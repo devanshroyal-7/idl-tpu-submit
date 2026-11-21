@@ -1,0 +1,27 @@
+# Course packages for TPU jobs, installed by `make tpu-env` into
+# /tartan/11785/envs/<TPU_ENV_NAME> on top of the stock JAX TPU image.
+#
+# Do not list jax, jaxlib, libtpu, flax, optax, orbax-checkpoint, numpy, or ml-dtypes:
+# the image provides them and the builder freezes them with a constraints file, so
+# they always match the libtpu on the chip.
+#
+# torch, torchaudio, and torchvision are installed in the same pip run from the CPU
+# wheel index (they are only used for data loading and audio/image transforms), so
+# pip picks one matching set. The exact versions land in env.lock next to the env.
+torch
+torchaudio
+torchvision
+
+pyyaml>=6.0
+tqdm>=4.66
+pandas>=2.1
+scipy>=1.11
+scikit-learn>=1.4
+matplotlib>=3.8
+wandb>=0.19
+requests>=2.31
+
+# Speech and text homeworks
+tokenizers>=0.21
+Levenshtein>=0.25
+jiwer>=3.0

@@ -1,32 +1,26 @@
-# Opt-in HTTPS ingress for the laptop CLI. Not applied by scripts/03_deploy_hub.sh
-# or scripts/08_setup_iap.sh. JupyterHub stays on k8s/ingress-iap.yaml.
+# Public HTTPS endpoint for the laptop CLI (applied by scripts/14_expose_submit.sh).
 #
-# TA testing does not need this. `python submit_tpu.py run --port-forward` reaches the
-# existing ClusterIP Service through the Kubernetes API and does not change DNS.
+# A second Service (same pod selector), its own Ingress, Google-managed certificate,
+# and static IP (tpu-submit-ip). No IAP: tpu-submit itself verifies every request's
+# Google ID token (aud = the course OAuth client, verified @andrew.cmu.edu email or an
+# allowlisted one), so the CLI needs only `submit_tpu.py login`. HTTPS only, because
+# requests carry those tokens.
 #
-# This file adds a second Service (same pod selector), its own Ingress, certificate,
-# and static IP (tpu-submit-ip). A second NetworkPolicy is unioned with the one in
-# tpu-submit.yaml, so notebooks and TPU jobs can still connect.
+# A second NetworkPolicy, unioned with the one in tpu-submit.yaml, admits Google's
+# front ends and health checkers.
 #
-# IAP sits in front, same as the hub. Programmatic clients must mint an identity token
-# whose audience is that IAP client id. Keep "tpu-submit" in OIDC_AUDIENCES as well so
-# port-forward keeps working:
-#
-#   kubectl -n NS set env deployment/tpu-submit \
-#     OIDC_AUDIENCES=tpu-submit,IAP_OAUTH_CLIENT_ID
+# TAs can skip this and use `python submit_tpu.py --port-forward ...` through kubectl.
 #
 # Placeholders filled by scripts/14_expose_submit.sh:
 #   __SUBMIT_HOST__   submit.<DOMAIN>, or submit.<ip>.nip.io
-#   __NAMESPACE__     the hub namespace
+#   __NAMESPACE__     the platform namespace
 ---
 apiVersion: cloud.google.com/v1
 kind: BackendConfig
 metadata:
-  name: tpu-submit-iap
+  name: tpu-submit-backend
   namespace: __NAMESPACE__
 spec:
-  iap:
-    enabled: true
   healthCheck:
     type: HTTP
     requestPath: /healthz
@@ -55,7 +49,7 @@ metadata:
   namespace: __NAMESPACE__
   annotations:
     cloud.google.com/neg: '{"ingress": true}'
-    cloud.google.com/backend-config: '{"default": "tpu-submit-iap"}'
+    cloud.google.com/backend-config: '{"default": "tpu-submit-backend"}'
 spec:
   selector:
     app.kubernetes.io/name: tpu-submit
@@ -72,7 +66,7 @@ metadata:
   annotations:
     kubernetes.io/ingress.global-static-ip-name: tpu-submit-ip
     networking.gke.io/managed-certificates: tpu-submit-cert
-    kubernetes.io/ingress.allow-http: "true"
+    kubernetes.io/ingress.allow-http: "false"
 spec:
   ingressClassName: "gce"
   rules:
@@ -87,7 +81,7 @@ spec:
                 port:
                   number: 8080
 ---
-# GFE and health-check ranges. Combined with the existing tpu-submit policy (union).
+# Google front-end and health-check ranges. Unioned with the tpu-submit policy.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
