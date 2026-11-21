@@ -5,7 +5,11 @@ dataset name (looked up in the host's list or Tartan store), and env values, whi
 into a Secret. Queue label, chip count, image, priority, deadline, and service account
 are fixed.
 
-Shape notes forced by GKE, same as k8s/student-tpu-job.yaml:
+No course image: the container is the stock JAX TPU image, the wrapper comes from a
+ConfigMap mounted at /opt/tpu, and with TPU_ENV_NAME set it runs under the shared venv
+on the read-only Tartan mount, so the student's script uses that venv's packages.
+
+Shape notes forced by GKE:
   * One pod per TPU node, and the pod takes every chip on it. ct5lp-hightpu-1t has one.
   * The two nodeSelector labels are what make Autopilot pick ct5lp-hightpu-1t.
   * TPU nodes carry a NoSchedule taint, so the toleration is required.
@@ -23,6 +27,15 @@ from .config import Settings
 
 CONTAINER = "job"
 WORK_DIR = "/work"
+ENTRYPOINT_DIR = "/opt/tpu"
+_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def job_python(settings: Settings) -> str:
+    """Interpreter for the wrapper and the student's script."""
+    if settings.tpu_env_name and settings.tartan_bucket:
+        return f"{settings.tartan_mount_path.rstrip('/')}/envs/{settings.tpu_env_name}/bin/python"
+    return "python3"
 TARTAN_GCSFUSE_MOUNT_OPTIONS = (
     "implicit-dirs,file-cache:max-size-mb:0,"
     "metadata-cache:stat-cache-max-size-mb:2048,"
@@ -61,8 +74,21 @@ def build_job(
         # Hour-long progress bars otherwise write a line every 0.1 s.
         {"name": "TQDM_MININTERVAL", "value": "30"},
     ]
-    volume_mounts = [{"name": "work", "mountPath": WORK_DIR}]
-    volumes: list[dict] = [{"name": "work", "emptyDir": {"sizeLimit": settings.job_disk}}]
+    python = job_python(settings)
+    if python != "python3":
+        venv = python.rsplit("/bin/", 1)[0]
+        env.extend([
+            {"name": "VIRTUAL_ENV", "value": venv},
+            {"name": "PATH", "value": f"{venv}/bin:{_SYSTEM_PATH}"},
+        ])
+    volume_mounts = [
+        {"name": "work", "mountPath": WORK_DIR},
+        {"name": "entrypoint", "mountPath": ENTRYPOINT_DIR, "readOnly": True},
+    ]
+    volumes: list[dict] = [
+        {"name": "work", "emptyDir": {"sizeLimit": settings.job_disk}},
+        {"name": "entrypoint", "configMap": {"name": settings.entrypoint_configmap, "defaultMode": 0o555}},
+    ]
     template_metadata: dict = {"labels": labels}
 
     if settings.tartan_bucket:
@@ -70,7 +96,7 @@ def build_job(
         env.extend([
             {"name": "TARTAN_BUCKET", "value": settings.tartan_bucket},
             {"name": "TARTAN_MOUNT_PATH", "value": settings.tartan_mount_path},
-            {"name": "SHARED_ENV_NAME", "value": settings.shared_env_name},
+            {"name": "SHARED_ENV_NAME", "value": settings.tpu_env_name or settings.shared_env_name},
         ])
         volume_mounts.extend([
             {"name": "course-tartan", "mountPath": settings.tartan_mount_path, "readOnly": True},
@@ -151,7 +177,7 @@ def build_job(
                         {
                             "name": CONTAINER,
                             "image": settings.job_image,
-                            "command": ["python3", "/opt/tpu/tpu_entrypoint.py"],
+                            "command": [python, f"{ENTRYPOINT_DIR}/tpu_entrypoint.py"],
                             "args": [script, *args],
                             "env": env,
                             "envFrom": [{"secretRef": {"name": name}}],

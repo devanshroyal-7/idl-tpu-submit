@@ -118,3 +118,34 @@ def test_tartan_bucket_mounts_gcsfuse_read_only(settings):
     assert vols["course-tartan"]["csi"]["volumeAttributes"]["bucketName"] == "cmu-idl-ocean"
     assert ",ro" in vols["course-tartan"]["csi"]["volumeAttributes"]["mountOptions"]
 
+
+
+def test_shared_env_runs_without_a_course_image(settings):
+    from dataclasses import replace
+
+    from tpu_submit import jobspec
+
+    s = replace(settings, tartan_bucket="course-tartan", tpu_env_name="idlf26-tpu")
+    job = jobspec.build_job(s, user="alice", job_id="20260101-000000-abcd", script="train.py",
+                            args=[], dataset_uri="", token_sha="x")
+    pod = job["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert container["command"] == ["/tartan/11785/envs/idlf26-tpu/bin/python", "/opt/tpu/tpu_entrypoint.py"]
+    env = {e["name"]: e["value"] for e in container["env"]}
+    assert env["VIRTUAL_ENV"] == "/tartan/11785/envs/idlf26-tpu"
+    assert env["PATH"].startswith("/tartan/11785/envs/idlf26-tpu/bin:")
+    vols = {v["name"]: v for v in pod["volumes"]}
+    assert vols["entrypoint"]["configMap"]["name"] == "tpu-entrypoint"
+    mounts = {m["name"]: m for m in container["volumeMounts"]}
+    assert mounts["entrypoint"]["mountPath"] == "/opt/tpu" and mounts["entrypoint"]["readOnly"]
+
+
+def test_default_image_is_stock_and_env_needs_tartan():
+    import pytest
+    from tpu_submit.config import DEFAULT_TPU_IMAGE, Settings
+
+    base = {"NAMESPACE": "cmu-idl", "STUDENT_BUCKET": "b"}
+    assert Settings.from_env(base).job_image == DEFAULT_TPU_IMAGE
+    assert Settings.from_env({**base, "TPU_BASE_IMAGE": "img:1"}).job_image == "img:1"
+    with pytest.raises(ValueError, match="TARTAN_BUCKET"):
+        Settings.from_env({**base, "TPU_ENV_NAME": "idlf26-tpu"})

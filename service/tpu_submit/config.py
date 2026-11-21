@@ -25,6 +25,8 @@ def _parse_datasets(raw: str) -> dict[str, str]:
     return out
 
 
+DEFAULT_TPU_IMAGE = "us-docker.pkg.dev/cloud-tpu-images/jax-ai-image/tpu:latest"
+
 # Client id gcloud puts in `aud` for user accounts' ID tokens.
 GCLOUD_CLIENT_ID = "32555940559.apps.googleusercontent.com"
 
@@ -33,7 +35,9 @@ GCLOUD_CLIENT_ID = "32555940559.apps.googleusercontent.com"
 class Settings:
     namespace: str
     public_url: str
-    job_image: str
+    # Stock JAX TPU image every job runs. Pin a tag in config.env; packages come from
+    # the shared env below, so changing them never needs an image build.
+    job_image: str = DEFAULT_TPU_IMAGE
     student_bucket: str = ""
     # Filesystem store instead of GCS. For local development and tests only.
     store_dir: str = ""
@@ -41,6 +45,11 @@ class Settings:
     tartan_bucket: str = ""
     tartan_mount_path: str = "/tartan/11785"
     shared_env_name: str = "idlf26jax"
+    # venv on Tartan built for job_image's Python (scripts/09_setup_shared_env.sh with
+    # BASE_IMAGE). Jobs run /tartan/11785/envs/<name>/bin/python. Empty: image python3.
+    tpu_env_name: str = ""
+    # ConfigMap holding tpu_entrypoint.py, mounted at /opt/tpu (scripts/03_deploy_submit.sh).
+    entrypoint_configmap: str = "tpu-entrypoint"
     # JupyterHub token auth. Empty (the default) accepts only Google ID tokens.
     hub_api_url: str = ""
     service_name: str = "tpu-submit"
@@ -89,12 +98,14 @@ class Settings:
         settings = cls(
             namespace=namespace,
             public_url=get("PUBLIC_URL", f"http://tpu-submit.{namespace}.svc.cluster.local:8080"),
-            job_image=get("TPU_JOB_IMAGE"),
+            job_image=get("TPU_BASE_IMAGE") or get("TPU_JOB_IMAGE") or DEFAULT_TPU_IMAGE,
             student_bucket=get("STUDENT_BUCKET"),
             store_dir=get("STORE_DIR"),
             tartan_bucket=get("TARTAN_BUCKET", get("OCEAN_BUCKET")),
             tartan_mount_path=get("TARTAN_MOUNT_PATH", "/tartan/11785") or "/tartan/11785",
             shared_env_name=get("SHARED_ENV_NAME", "idlf26jax") or "idlf26jax",
+            tpu_env_name=get("TPU_ENV_NAME"),
+            entrypoint_configmap=get("ENTRYPOINT_CONFIGMAP", "tpu-entrypoint") or "tpu-entrypoint",
             hub_api_url=get("HUB_API_URL").rstrip("/"),
             service_name=get("SERVICE_NAME", "tpu-submit"),
             require_access_scope=get("REQUIRE_ACCESS_SCOPE", "true").lower() in ("1", "true", "yes"),
@@ -129,8 +140,8 @@ class Settings:
             if "ADMIN_EMAILS" in env else (),
             allow_gcloud_tokens=get("ALLOW_GCLOUD_TOKENS", "false").lower() in ("1", "true", "yes"),
         )
-        if not settings.job_image:
-            raise ValueError("TPU_JOB_IMAGE is required")
+        if settings.tpu_env_name and not settings.tartan_bucket:
+            raise ValueError("TPU_ENV_NAME needs TARTAN_BUCKET: the env lives on the Tartan mount")
         if not settings.student_bucket and not settings.store_dir:
             raise ValueError("STUDENT_BUCKET is required")
         if (
