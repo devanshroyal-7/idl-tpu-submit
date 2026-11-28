@@ -91,6 +91,8 @@ make deploy                           # tpu-submit
 make smoke-submit                     # one real TPU job end to end
 make expose                           # public HTTPS URL; set SUBMIT_URL in config.env
 make starter DEST=../hw1p2            # put submit_tpu.py + tpu_course.json in a homework repo
+make teardown-submit                  # remove tpu-submit, warm pool, ingress, and IP (keep cluster)
+make teardown                         # delete the whole cluster + audit all billable GCP resources
 ```
 
 The course OAuth client: Google Cloud console → APIs & Services → Credentials →

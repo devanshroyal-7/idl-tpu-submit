@@ -7,7 +7,7 @@
 # ==============================================================================
 
 .PHONY: help test preflight cluster storage tpu-env deploy expose smoke-submit \
-        warm-on warm-off starter starter-sync shared-env teardown
+        warm-on warm-off starter starter-sync shared-env teardown-submit teardown
 
 help:
 	@echo "One-time setup (in order):"
@@ -27,7 +27,8 @@ help:
 	@echo "Day to day:"
 	@echo "  make test                 service, client, and job-wrapper tests (no cloud)"
 	@echo "  make warm-on [WARM=n]     keep n TPU nodes warm before a deadline; make warm-off"
-	@echo "  make teardown             delete the cluster"
+	@echo "  make teardown-submit      remove tpu-submit, jobs, warm pool, ingress, and static IP (keep cluster)"
+	@echo "  make teardown             delete the cluster and audit all remaining billable resources"
 	@echo ""
 	@echo "Legacy (JupyterHub cutover only):"
 	@echo "  make shared-env           Ayush's notebook env + Jupyter kernel on Tartan"
@@ -70,6 +71,9 @@ starter-sync:
 
 shared-env:
 	ENV="$(ENV)" REQ="$(REQ)" bash scripts/09_setup_shared_env.sh
+
+teardown-submit:
+	bash scripts/98_teardown_submit.sh
 
 teardown:
 	bash scripts/99_teardown.sh

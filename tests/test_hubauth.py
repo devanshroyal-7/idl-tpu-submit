@@ -112,6 +112,14 @@ def test_oidc_admin_email():
     assert auth.user_for_token(JWT) == {"name": "prof", "admin": True}
 
 
+def test_oidc_admin_email_outside_domain_is_allowed():
+    auth = _oidc(
+        lambda token, audience: _claims("Ayush@gmail.com"),
+        admin=("ayush@gmail.com",),
+    )
+    assert auth.user_for_token(JWT) == {"name": "ayush@gmail.com", "admin": True}
+
+
 def test_oidc_unverified_email_is_refused():
     auth = _oidc(lambda token, audience: _claims(verified=False))
     assert auth.user_for_token(JWT) is None

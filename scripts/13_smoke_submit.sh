@@ -46,14 +46,43 @@ out.mkdir(parents=True, exist_ok=True)
 print("smoke ok")
 PY
 
-env -u JUPYTERHUB_API_TOKEN TPU_SUBMIT_URL="http://127.0.0.1:${PORT}" \
-PYTHONPATH="${REPO_ROOT}/client" SMOKE_WORK="${WORK}" python3 - <<'PY'
+if command -v gcloud >/dev/null 2>&1; then
+  GCLOUD_ACCT=$(gcloud config get-value account 2>/dev/null || true)
+  log_info "local gcloud account: ${GCLOUD_ACCT:-<none>}"
+fi
+
+set +e
+env -u JUPYTERHUB_API_TOKEN -u TPU_SUBMIT_AUDIENCE \
+  ${SMOKE_AUDIENCE:+TPU_SUBMIT_AUDIENCE="${SMOKE_AUDIENCE}"} \
+  TPU_SUBMIT_URL="http://127.0.0.1:${PORT}" \
+  PYTHONPATH="${REPO_ROOT}/client" SMOKE_WORK="${WORK}" python3 - <<'PY'
 import os, sys
 from pathlib import Path
 import submit_tpu
 
+if not submit_tpu._course_config().get("client_id"):
+    try:
+        tok = submit_tpu._gcloud_identity_token()
+        claims = submit_tpu._jwt_claims(tok)
+        print(
+            f"gcloud token claims: email={claims.get('email')!r} "
+            f"email_verified={claims.get('email_verified')!r} aud={claims.get('aud')!r}",
+            flush=True,
+        )
+    except submit_tpu.SubmitError as exc:
+        print(f"gcloud token check failed: {exc}", file=sys.stderr)
+        sys.exit(2)
+
 work = Path(os.environ["SMOKE_WORK"])
-print("service sees:", submit_tpu.usage())
+try:
+    me = submit_tpu.usage()
+except submit_tpu.SubmitError as exc:
+    print(f"auth/service check failed: {exc}", file=sys.stderr)
+    if "401" in str(exc):
+        sys.exit(41)
+    sys.exit(1)
+
+print("service sees:", me)
 job = submit_tpu.submit(str(work / "smoke" / "hello.py"),
                         dataset=os.environ.get("SMOKE_DATASET") or None)
 info = submit_tpu.watch(job, poll=5)
@@ -65,4 +94,19 @@ if not ok.exists():
     sys.exit("job succeeded but expts/smoke/ok.txt was not uploaded")
 print("downloaded:", ok.read_text())
 PY
+RC=$?
+set -e
+
+if [[ "${RC}" -eq 41 ]]; then
+  log_error "tpu-submit returned HTTP 401 (Unauthorized)."
+  echo "    Check config.env and re-deploy with \`make deploy\`:" >&2
+  echo "      1. ALLOW_GCLOUD_TOKENS=true (for gcloud tokens during TA testing)" >&2
+  echo "      2. Your gcloud email matches ALLOWED_EMAIL_DOMAINS (${ALLOWED_EMAIL_DOMAINS})," >&2
+  echo "         ALLOWED_EMAILS (${ALLOWED_EMAILS:-<empty>}), or ADMIN_EMAILS (${ADMIN_EMAILS:-<empty>})" >&2
+  echo "    Recent tpu-submit pod logs:" >&2
+  kubectl --context="${GKE_CTX}" -n "${NAMESPACE}" logs deploy/tpu-submit --tail=20 >&2 || true
+  exit 1
+elif [[ "${RC}" -ne 0 ]]; then
+  exit "${RC}"
+fi
 log_success "submission service smoke test passed"

@@ -41,6 +41,15 @@ async def main() -> None:
     if hub is None and oidc is None:
         raise SystemExit("No auth configured: set OIDC_AUDIENCES (course OAuth client id) or HUB_API_URL")
     auth = DualAuth(hub, oidc)
+    logging.getLogger("tpu_submit").info(
+        "auth config: audiences=%s allow_gcloud_tokens=%s domains=%s allowed_emails=%d admin_emails=%d hub=%s",
+        settings.accepted_audiences,
+        settings.allow_gcloud_tokens,
+        settings.allowed_email_domains,
+        len(settings.allowed_emails),
+        len(settings.admin_emails),
+        bool(settings.hub_api_url),
+    )
     executor = ThreadPoolExecutor(max_workers=32)
     app = make_app(core, auth, settings, executor)
     server = app.listen(settings.port, max_buffer_size=64 * 1024 * 1024, idle_connection_timeout=900)

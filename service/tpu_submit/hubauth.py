@@ -20,10 +20,13 @@ Job pods do not use either mode. They send a per-job bearer token to /internal/*
 from __future__ import annotations
 
 import hashlib
+import logging
 import threading
 import time
 
 import requests
+
+log = logging.getLogger("tpu_submit.auth")
 
 
 class HubAuth:
@@ -103,7 +106,10 @@ class GoogleOIDCAuth:
 
     def user_for_token(self, token: str) -> dict | None:
         """Return {"name", "admin"} for an allowed Google account, else None."""
-        if not token or not looks_like_jwt(token) or not self.audiences:
+        if not token or not looks_like_jwt(token):
+            return None
+        if not self.audiences:
+            log.warning("OIDC rejected token: no OIDC audiences configured")
             return None
         key = hashlib.sha256(token.encode()).hexdigest()
         now = time.monotonic()
@@ -120,15 +126,22 @@ class GoogleOIDCAuth:
 
     def _verify(self, token: str) -> dict | None:
         claims = None
+        last_err: Exception | None = None
         for audience in self.audiences:
             try:
                 claims = self._verify_one(token, audience)
-            except Exception:
+            except Exception as exc:
+                last_err = exc
                 claims = None
                 continue
             if claims:
                 break
         if not claims:
+            log.warning(
+                "OIDC token verification failed for audiences %s: %s",
+                self.audiences,
+                last_err or "empty claims",
+            )
             return None
         return self._user_from_claims(claims)
 
@@ -144,14 +157,31 @@ class GoogleOIDCAuth:
 
     def _user_from_claims(self, claims: dict) -> dict | None:
         if not isinstance(claims, dict) or claims.get("email_verified") is not True:
+            log.warning(
+                "OIDC rejected token: email_verified is not true (email=%r)",
+                claims.get("email") if isinstance(claims, dict) else None,
+            )
             return None
         email = str(claims.get("email") or "").strip().lower()
         if email.count("@") != 1:
+            log.warning("OIDC rejected token: invalid email claim %r", email)
             return None
         local, domain = email.split("@", 1)
         if not local or not domain or any(c in local for c in " /\\\x00"):
+            log.warning("OIDC rejected token: malformed email claim %r", email)
             return None
-        if email not in self.allowed_emails and domain not in self.domains:
+        if (
+            email not in self.allowed_emails
+            and email not in self.admin_emails
+            and domain not in self.domains
+        ):
+            log.warning(
+                "OIDC rejected email %s (allowed domains=%s, allowlist size=%d, admin size=%d)",
+                email,
+                self.domains,
+                len(self.allowed_emails),
+                len(self.admin_emails),
+            )
             return None
         # Primary domain: the local part, as JupyterHub stored it. Everyone else: the
         # whole email, so a short name on another domain cannot alias a student.
