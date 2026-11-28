@@ -118,7 +118,7 @@ spec:
                 -r /etc/requirements/requirements.txt
               /tmp/env/bin/python - <<'PY'
               import importlib, sys
-              mods = ["jax", "flax", "optax", "orbax.checkpoint", "torch", "torchaudio", "torchvision", "yaml", "tqdm"]
+              mods = ["jax", "flax", "optax", "orbax.checkpoint", "torch", "torchaudio", "torchvision", "yaml", "tqdm", "tokenizers", "sacrebleu", "rouge_score"]
               for m in mods:
                   mod = importlib.import_module(m)
                   print(f"   {m:18s} {getattr(mod, '__version__', '')}")

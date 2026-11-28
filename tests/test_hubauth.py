@@ -128,6 +128,9 @@ def test_oidc_bad_signature_is_refused():
 
 
 def test_oidc_tries_each_audience_via_google_verifier(monkeypatch):
+    import sys
+    import types
+
     calls = []
 
     def verify_oauth2_token(token, request, audience):
@@ -136,9 +139,33 @@ def test_oidc_tries_each_audience_via_google_verifier(monkeypatch):
             raise ValueError("wrong audience")
         return _claims("bob@andrew.cmu.edu")
 
-    import google.oauth2.id_token as id_token
+    try:
+        import google.oauth2.id_token as id_token
+        monkeypatch.setattr(id_token, "verify_oauth2_token", verify_oauth2_token)
+    except ModuleNotFoundError:
+        google_pkg = sys.modules.get("google") or types.ModuleType("google")
+        auth_pkg = types.ModuleType("google.auth")
+        transport_pkg = types.ModuleType("google.auth.transport")
+        requests_mod = types.ModuleType("google.auth.transport.requests")
+        requests_mod.Request = lambda: object()
+        oauth2_pkg = types.ModuleType("google.oauth2")
+        id_token_mod = types.ModuleType("google.oauth2.id_token")
+        id_token_mod.verify_oauth2_token = verify_oauth2_token
+        monkeypatch.setattr(google_pkg, "auth", auth_pkg, raising=False)
+        monkeypatch.setattr(google_pkg, "oauth2", oauth2_pkg, raising=False)
+        monkeypatch.setattr(auth_pkg, "transport", transport_pkg, raising=False)
+        monkeypatch.setattr(transport_pkg, "requests", requests_mod, raising=False)
+        monkeypatch.setattr(oauth2_pkg, "id_token", id_token_mod, raising=False)
+        for name, mod in (
+            ("google", google_pkg),
+            ("google.auth", auth_pkg),
+            ("google.auth.transport", transport_pkg),
+            ("google.auth.transport.requests", requests_mod),
+            ("google.oauth2", oauth2_pkg),
+            ("google.oauth2.id_token", id_token_mod),
+        ):
+            monkeypatch.setitem(sys.modules, name, mod)
 
-    monkeypatch.setattr(id_token, "verify_oauth2_token", verify_oauth2_token)
     auth = GoogleOIDCAuth(("tpu-submit", "iap-client"), ("andrew.cmu.edu",))
     assert auth.user_for_token(JWT) == {"name": "bob", "admin": False}
     assert calls == ["tpu-submit", "iap-client"]

@@ -254,3 +254,97 @@ def test_detach_message_names_the_cli(monkeypatch):
     assert "logs 20260101-000000-abcd --follow" in text
     assert "--port-forward" in text
     assert "cancel 20260101-000000-abcd" in text
+
+
+def test_session_bypasses_proxy_for_loopback_only(monkeypatch):
+    monkeypatch.setenv("JUPYTERHUB_API_TOKEN", "tok")
+    monkeypatch.setattr(submit_tpu, "SERVICE_URL", "http://127.0.0.1:18080")
+    assert submit_tpu._session().trust_env is False
+
+    monkeypatch.setattr(submit_tpu, "SERVICE_URL", "http://localhost:8080")
+    assert submit_tpu._session().trust_env is False
+
+    monkeypatch.setattr(submit_tpu, "SERVICE_URL", "https://submit.example.edu")
+    assert submit_tpu._session().trust_env is True
+
+
+def test_cli_run_passes_resume_from_and_env(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "train.py").write_text("print(1)\n")
+    monkeypatch.setattr(submit_tpu, "SERVICE_URL", "http://example")
+    monkeypatch.setenv("JUPYTERHUB_API_TOKEN", "t")
+    seen = {}
+
+    def fake_submit(script, args=(), env=None, dataset="default", resume_from=None, root=None, follow=False):
+        seen.update(
+            script=script, args=list(args), env=env, dataset=dataset,
+            resume_from=resume_from, root=str(root), follow=follow,
+        )
+        return submit_tpu.Job("20260101-000000-abcd", {"id": "20260101-000000-abcd", "state": "queued"})
+
+    monkeypatch.setattr(submit_tpu, "submit", fake_submit)
+    rc = submit_tpu.main([
+        "run", "--entry", "train.py", "--dataset", "none",
+        "--resume-from", "20260101-000000-prev",
+        "--env", "WANDB_PROJECT=hw4p2",
+        "--env", "EXTRA=a=b",
+    ])
+    assert rc == 0
+    assert seen["dataset"] == "none"
+    assert seen["resume_from"] == "20260101-000000-prev"
+    assert seen["env"] == {"WANDB_PROJECT": "hw4p2", "EXTRA": "a=b"}
+
+
+def test_cli_run_rejects_malformed_env(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "train.py").write_text("print(1)\n")
+    monkeypatch.setattr(submit_tpu, "SERVICE_URL", "http://example")
+    monkeypatch.setenv("JUPYTERHUB_API_TOKEN", "t")
+    with pytest.raises(submit_tpu.SubmitError, match="KEY=VAL"):
+        submit_tpu.main(["run", "--entry", "train.py", "--env", "NO_EQUALS"])
+
+
+def test_cli_files_and_pull_subcommands(monkeypatch, capsys):
+    monkeypatch.setattr(submit_tpu, "SERVICE_URL", "http://example")
+    monkeypatch.setenv("JUPYTERHUB_API_TOKEN", "t")
+    monkeypatch.setattr(
+        submit_tpu, "files",
+        lambda job_id=None: [{"path": "expts/submission.csv", "size": 42}],
+    )
+    pulled = {}
+
+    def fake_pull(job_id=None, dest=None, pattern="*"):
+        pulled.update(job_id=job_id, dest=dest, pattern=pattern)
+        return Path(dest or "tpu_runs/x")
+
+    monkeypatch.setattr(submit_tpu, "pull", fake_pull)
+    assert submit_tpu.main(["files", "20260101-000000-abcd"]) == 0
+    assert "expts/submission.csv" in capsys.readouterr().out
+
+    assert submit_tpu.main([
+        "pull", "20260101-000000-abcd", "--out", "./out", "--pattern", "*.csv",
+    ]) == 0
+    assert pulled == {"job_id": "20260101-000000-abcd", "dest": "./out", "pattern": "*.csv"}
+
+
+def test_cli_no_follow_prints_logs_hint(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "train.py").write_text("print(1)\n")
+    monkeypatch.setattr(submit_tpu, "SERVICE_URL", "http://127.0.0.1:8080")
+    monkeypatch.setenv("JUPYTERHUB_API_TOKEN", "t")
+    monkeypatch.setattr(submit_tpu, "_CLI_MODE", True)
+    monkeypatch.setattr(submit_tpu, "_CLI_PREFIX", " --port-forward")
+
+    def fake_call(method, path, **kw):
+        if path == "/api/preflight":
+            return _Resp(200, {"ok": True})
+        if path == "/api/uploads":
+            return _Resp(200, {"upload_id": "u1"})
+        if path == "/api/jobs":
+            return _Resp(200, {"id": "20260101-000000-abcd", "state": "queued"})
+        raise AssertionError(f"unexpected {method} {path}")
+
+    monkeypatch.setattr(submit_tpu, "_call", fake_call)
+    submit_tpu.submit("train.py", follow=False)
+    out = capsys.readouterr().out
+    assert "python submit_tpu.py logs 20260101-000000-abcd --port-forward --follow" in out

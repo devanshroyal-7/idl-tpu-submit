@@ -25,3 +25,10 @@ requests>=2.31
 tokenizers>=0.21
 Levenshtein>=0.25
 jiwer>=3.0
+
+# HW4P2 (WebNLG SFT & LoRA evaluation)
+sacrebleu==2.6.0
+rouge-score==0.1.2
+portalocker>=2.0.0
+tabulate>=0.8.9
+nltk>=3.8.0

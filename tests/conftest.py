@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import os
 import sys
 import threading
 import uuid
@@ -121,6 +122,18 @@ class FakeAuth:
     def user_for_token(self, token: str, scheme: str = "token"):
         del scheme
         return self.tokens.get(token)
+
+
+@pytest.fixture(autouse=True)
+def _bypass_proxies_for_local_tests(monkeypatch):
+    """Ensure local Tornado e2e tests never route 127.0.0.1 through HTTP_PROXY."""
+    for var in ("no_proxy", "NO_PROXY"):
+        existing = os.environ.get(var, "").strip()
+        parts = [p.strip() for p in existing.split(",") if p.strip()]
+        for host in ("localhost", "127.0.0.1"):
+            if host not in parts:
+                parts.append(host)
+        monkeypatch.setenv(var, ",".join(parts))
 
 
 @pytest.fixture

@@ -70,7 +70,9 @@ def batch(step: int, batch_size: int, features: int, n_classes: int):
 
 def smoke(cfg: dict, data_path: str) -> None:
     devices = jax.devices()
-    assert devices and devices[0].platform == "cpu", devices
+    assert devices, "no JAX devices found"
+    if not os.environ.get("TPU_JOB_ID"):
+        assert devices[0].platform == "cpu", devices
     features = int(cfg["features"])
     n_classes = int(cfg["classes"])
     model = Tiny(features, n_classes, rngs=nnx.Rngs(0))

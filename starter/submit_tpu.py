@@ -416,13 +416,23 @@ def _service_url() -> str:
     return SERVICE_URL
 
 
+def _is_loopback_url(url: str) -> bool:
+    return url.startswith((
+        "http://127.0.0.1", "http://localhost", "http://[::1]",
+        "https://127.0.0.1", "https://localhost", "https://[::1]",
+    ))
+
+
 def _session() -> requests.Session:
-    if not _service_url():
+    url = _service_url()
+    if not url:
         raise SubmitError(
             "No service URL: tpu_course.json is missing its \"url\" and TPU_SUBMIT_URL is not set. "
             "TAs can pass --port-forward instead."
         )
     s = requests.Session()
+    if _is_loopback_url(url):
+        s.trust_env = False
     s.headers["Authorization"] = _auth_header()
     return s
 
@@ -592,6 +602,8 @@ def submit(
     print(f"submitted job {job.id}: python {rel_script} {' '.join(spec['args'])}".rstrip(), flush=True)
     if follow:
         watch(job)
+    elif _CLI_MODE:
+        print(f"watch it with: python submit_tpu.py logs {job.id}{_CLI_PREFIX} --follow", flush=True)
     else:
         print(f"watch it with submit_tpu.watch('{job.id}')", flush=True)
     return job
@@ -913,6 +925,19 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _parse_env_pairs(pairs: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in pairs:
+        if "=" not in item:
+            raise SubmitError(f"Invalid --env {item!r}; expected KEY=VAL.")
+        key, val = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise SubmitError(f"Invalid --env {item!r}; variable name cannot be empty.")
+        out[key] = val
+    return out
+
+
 def main(argv=None) -> int:
     """Local CLI. Library callers (notebooks) do not go through here."""
     global SERVICE_URL, _CLI_MODE, _CLI_PREFIX
@@ -939,6 +964,8 @@ def main(argv=None) -> int:
     )
     p_run.add_argument("--root", default=None, help="Directory to pack (default: working directory)")
     p_run.add_argument("--dataset", default="default")
+    p_run.add_argument("--resume-from", default=None, help="Previous job ID whose expts/ checkpoints to restore")
+    p_run.add_argument("--env", action="append", default=[], metavar="KEY=VAL", help="Extra env var (repeatable)")
     p_run.add_argument("script_args", nargs=argparse.REMAINDER, help="Extra script args after --")
 
     p_logs = sub.add_parser("logs", help="Print or follow a job log")
@@ -956,6 +983,16 @@ def main(argv=None) -> int:
     p_cancel = sub.add_parser("cancel", help="Delete a queued or running job")
     _add_common(p_cancel)
     p_cancel.add_argument("job_id")
+
+    p_files = sub.add_parser("files", help="List uploaded artifacts (job.log and expts/...)")
+    _add_common(p_files)
+    p_files.add_argument("job_id", nargs="?")
+
+    p_pull = sub.add_parser("pull", help="Mirror uploaded artifacts (expts/ and job.log) locally")
+    _add_common(p_pull)
+    p_pull.add_argument("job_id", nargs="?")
+    p_pull.add_argument("--out", default=None, help="Destination directory (default: ./tpu_runs/<job_id>)")
+    p_pull.add_argument("--pattern", default="*", help="Glob filter for paths, e.g. '*submission.csv'")
 
     p_dl = sub.add_parser("download", help="Copy one artifact back to this machine")
     _add_common(p_dl)
@@ -987,10 +1024,13 @@ def main(argv=None) -> int:
                 extra = extra[1:]
             if args.config:
                 extra = ["--config", args.config, *extra]
+            cli_env = _parse_env_pairs(args.env) if args.env else None
             submit(
                 args.entry,
                 args=extra,
+                env=cli_env,
                 dataset=args.dataset,
+                resume_from=args.resume_from,
                 root=args.root or os.getcwd(),
                 follow=args.follow,
             )
@@ -1006,6 +1046,14 @@ def main(argv=None) -> int:
                 status()
         elif args.cmd == "cancel":
             cancel(args.job_id)
+        elif args.cmd == "files":
+            listing = files(args.job_id)
+            if not listing:
+                print("no uploaded files yet")
+            for item in listing:
+                print(f"{item['size']:>10}  {item['path']}")
+        elif args.cmd == "pull":
+            pull(args.job_id, dest=args.out, pattern=args.pattern)
         elif args.cmd == "download":
             download(args.job_id, file=args.file, dest=args.out)
     finally:
