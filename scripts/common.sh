@@ -17,13 +17,27 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# Source config.env if present in the repository root
+# Source config.env if present in the repository root, preserving caller env overrides
+# (e.g. `ALLOW_GCLOUD_TOKENS=true make deploy` or `make tpu-env TPU_ENV_NAME=...`).
 if [[ -f "${REPO_ROOT}/config.env" ]]; then
-  # Sourcing without overriding already exported environment variables
+  _PRESET_VARS=()
+  while IFS= read -r _var; do
+    [[ -n "${_var}" ]] || continue
+    if [[ -n "${!_var+x}" ]]; then
+      _PRESET_VARS+=("${_var}")
+      eval "_PRESET_VAL_${_var}=\"\${${_var}}\""
+    fi
+  done < <(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\2/p' "${REPO_ROOT}/config.env")
   set -a
   # shellcheck source=/dev/null
   source "${REPO_ROOT}/config.env"
   set +a
+  for _var in "${_PRESET_VARS[@]+"${_PRESET_VARS[@]}"}"; do
+    eval "${_var}=\"\${_PRESET_VAL_${_var}}\""
+    export "${_var}"
+    unset "_PRESET_VAL_${_var}"
+  done
+  unset _PRESET_VARS _var
 fi
 
 # ------------------------------------------------------------------------------
